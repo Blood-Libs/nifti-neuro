@@ -127,6 +127,27 @@ blood test --engine vm
   proofs (including on the full 295,328-byte 4D synthetic brain volume), `std.Tape` property
   tests, and zero-trap fuzzing.
 
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `nifti` 0.18.0 using identical fixtures, identical FNV-1a 64-bit output checksums (`8478759505233592195`), ABBA interleaving, and `5×` liveness gates. Full harness and all 246 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 238-nifti-neuro Benchmark Workload (NIH NIfTI-1 / NIfTI-2 Scientific Neuroimaging Codec)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 0.056 ms/call | 0.184 ms/call | **Blood 3.29× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 1896 KiB | 2732 KiB | -31% |
+| **Native ELF binary** (stripped release) | 151.0 KiB | 316.4 KiB | -52% |
+| **Release build time** (cold) | 2.3s | 5.8s | 2.5× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 0.058 ms/call | 0.064 ms/call | **Blood 1.11× faster** |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 13.1 KiB / **5.1 KiB** | 44.7 KiB / 14.6 KiB | -65% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 6.8 KiB / **3.7 KiB** | 36.4 KiB / 13.8 KiB | -73% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=42 executed=42 passed=42 failed=0 skipped=0 refused=0` (1.29s) | — | 0 failed, 0 refused |
+
+> **Honest note:** **Blood is 3.29× faster natively** (`0.056 ms` vs `0.184 ms`) and **Blood is 1.11× faster in WASM32** (-73% `Oz` gz), with `0 unsafe`, `caps: []`, -52% native ELF, and -31% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
+
 ## Credits & License
 
 Inspired by [`Enet4/nifti-rs`](https://github.com/Enet4/nifti-rs) (`nifti 0.18.0`,
