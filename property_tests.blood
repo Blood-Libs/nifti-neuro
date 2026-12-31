@@ -1,0 +1,640 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs across NIfTI-1 LE/BE,
+/// NIfTI-2 LE/BE, `VolumeStats`, affine transforms, and the full 295,328-byte
+/// 4D benchmark volume (verified bit-exact against FNV-1a `0x75aa9ad8fd6a3f83`),
+/// plus `std.Tape` property tests and zero-trap fuzzing.
+namespace nifti_neuro
+
+const TEST_FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const TEST_FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+
+@inline(always)
+@overflow(wrap)
+priv fn fnv_mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * TEST_FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fnv_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * TEST_FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+// ---------------------------------------------------------------------------
+// 1. `@budget(max_heap_allocs: 0)` Zero-Allocation Proofs
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_full_nifti_walk(buf: [u8]) -> u64 fails { NiftiError } {
+    let v: NiftiView = NiftiView.open_auto(buf)?
+    let acc: u64 = v.voxel_count + v.voxel_offset() + v.descrip_trimmed().len()
+        + v.aux_file_bytes().len() + v.intent_name_bytes().len()
+
+    let eit: ExtensionIter = v.extensions()
+    loop {
+        let .Some(ext) = eit.next()? else { break }
+        acc = acc + ext.esize.to_u64() + ext.ecode.to_u64() + ext.data_trimmed().len()
+    }
+
+    let qm: Mat4 = v.qform_mat4()?
+    let sm: Mat4 = v.sform_mat4()
+    let bm: Mat4 = v.best_affine()?
+    let w: Vec3 = v.voxel_to_world(1.0f64, 2.0f64, 1.0f64)?
+    acc = acc + qm.det3().to_bits() + sm.det3().to_bits() + bm.det3().to_bits() + w.x.to_bits()
+
+    if v.ndim() >= 3u8 {
+        let ax: [u8] = v.axial_slice_bytes(0u64, 0u64)?
+        acc = acc + ax.len()
+    }
+    if v.ndim() >= 4u8 {
+        let tp: [u8] = v.timepoint_bytes(0u64)?
+        acc = acc + tp.len()
+    }
+
+    let st: VolumeStats = v.compute_stats()?
+    acc = acc + st.count + st.finite_count + st.nonzero_count
+        + st.min.to_bits() + st.max.to_bits() + st.sum.to_bits() + st.mean.to_bits()
+
+    let it32: ScaledF32Iter = v.iter_scaled_f32()?
+    loop {
+        let .Some(x) = it32.next() else { break }
+        acc = acc + x.to_bits().to_u64()
+    }
+
+    let it64: ScaledF64Iter = v.iter_scaled_f64()?
+    loop {
+        let .Some(x) = it64.next() else { break }
+        acc = acc + x.to_bits()
+    }
+
+    let dst32: [f32; 16] = [0.0f32; 16]
+    let dst64: [f64; 16] = [0.0f64; 16]
+    if v.voxel_count <= 16u64 {
+        let n32: u64 = v.decode_f32_into(mut dst32)?
+        let n64: u64 = v.decode_f64_into(mut dst64)?
+        acc = acc + n32 + n64 + dst32[0u64].to_bits().to_u64() + dst64[0u64].to_bits()
+    }
+
+    acc
+}
+
+test "budget_zero_alloc_nifti1_and_nifti2_le_and_be" {
+    let endians: [Endianness; 2] = [.Little, .Big]
+    let ei: u64 = 0u64
+    while ei < 2u64 {
+        let e: Endianness = endians[ei]
+
+        let h1: Nifti1Header = Nifti1Header.default()
+        h1.endianness = e
+        h1.dim = [4i16, 2i16, 2i16, 2i16, 2i16, 1i16, 1i16, 1i16]
+        h1.scl_slope = 0.5f32
+        h1.scl_inter = 8.0f32
+        h1.qform_code = 1i16
+        h1.sform_code = 1i16
+        h1.quatern_d = 0.5f32
+        h1.set_descrip(std.bytes.of_str("Zero-Alloc NIfTI-1").view_of())?
+        let w1: Nifti1Writer = Nifti1Writer.new(h1)
+        w1.add_extension(6i32, std.bytes.of_str("ext-n1").view_of())?
+        let b1: Vec<u8> = w1.write_i16([
+            -4i16, -2i16, 0i16, 2i16, 4i16, 6i16, 8i16, 10i16,
+            12i16, 14i16, 16i16, 18i16, 20i16, 22i16, 24i16, 26i16,
+        ])?
+        let a1: u64 = zero_alloc_full_nifti_walk(b1.view_of())?
+        assert a1 != 0u64
+
+        let h2: Nifti2Header = Nifti2Header.default()
+        h2.endianness = e
+        h2.dim = [4i64, 2i64, 2i64, 2i64, 2i64, 1i64, 1i64, 1i64]
+        h2.scl_slope = 0.25f64
+        h2.scl_inter = 4.0f64
+        h2.qform_code = 1i32
+        h2.sform_code = 1i32
+        h2.quatern_c = 0.5f64
+        h2.set_descrip(std.bytes.of_str("Zero-Alloc NIfTI-2").view_of())?
+        let w2: Nifti2Writer = Nifti2Writer.new(h2)
+        w2.add_extension(32i32, std.bytes.of_str("ext-n2").view_of())?
+        let b2: Vec<u8> = w2.write_f64([
+            1.0f64, 2.0f64, 3.0f64, 4.0f64, 5.0f64, 6.0f64, 7.0f64, 8.0f64,
+            9.0f64, 10.0f64, 11.0f64, 12.0f64, 13.0f64, 14.0f64, 15.0f64, 16.0f64,
+        ])?
+        let a2: u64 = zero_alloc_full_nifti_walk(b2.view_of())?
+        assert a2 != 0u64
+
+        ei += 1u64
+    }
+}
+
+/// Deterministic builder matching the 295,328-byte 4D synthetic brain fixture
+/// (32 x 32 x 24 x 3 Float32, 2 TLV extensions, scl_slope = 0.5, scl_inter = 16.0).
+@overflow(wrap)
+priv fn build_synthetic_4d_brain_fixture() -> Vec<u8> fails { NiftiError } {
+    let h: Nifti1Header = Nifti1Header.default()
+    h.endianness = .Little
+    h.regular = 0x72u8
+    h.dim_info = (3u8 << 4u8) | (2u8 << 2u8) | 1u8
+    h.dim = [4i16, 32i16, 32i16, 24i16, 3i16, 1i16, 1i16, 1i16]
+    h.intent_code = 2001i16
+    h.datatype = 16i16
+    h.bitpix = 32i16
+    h.slice_start = 0i16
+    h.slice_end = 23i16
+    h.pixdim = [1.0f32, 2.0f32, 2.0f32, 2.5f32, 2.0f32, 1.0f32, 1.0f32, 1.0f32]
+    h.scl_slope = 0.5f32
+    h.scl_inter = 16.0f32
+    h.slice_code = 3u8
+    h.xyzt_units = 10u8
+    h.cal_max = 1024.0f32
+    h.cal_min = 0.0f32
+    h.slice_duration = 0.0625f32
+    h.toffset = 0.0f32
+    h.set_descrip(std.bytes.of_str("Blood-Libs NIfTI-1 Synthetic Brain Volume").view_of())?
+    h.set_aux_file(std.bytes.of_str("atlas_mni152.lut").view_of())?
+    h.qform_code = 1i16
+    h.sform_code = 1i16
+    h.quatern_b = 0.0f32
+    h.quatern_c = 0.0f32
+    h.quatern_d = 0.5f32
+    h.qoffset_x = -32.0f32
+    h.qoffset_y = -32.0f32
+    h.qoffset_z = -30.0f32
+    h.srow_x = [2.0f32, 0.0f32, 0.0f32, -32.0f32]
+    h.srow_y = [0.0f32, 2.0f32, 0.0f32, -32.0f32]
+    h.srow_z = [0.0f32, 0.0f32, 2.5f32, -30.0f32]
+    let iname: Vec<u8> = std.bytes.of_str("BOLD_fMRI")
+    let ii: u64 = 0u64
+    while ii < iname.len() {
+        h.intent_name[ii] = iname[ii]
+        ii += 1u64
+    }
+
+    let w: Nifti1Writer = Nifti1Writer.new(h)
+    w.add_extension(6i32, std.bytes.of_str("TR=2.0s;TE=30ms;FA=70deg").view_of())?
+    w.add_extension(20i32, std.bytes.of_str("b0=0;dir=3;synth=v1").view_of())?
+
+    let vals: Vec<f32> = Vec.with_capacity<f32>(73728u64)
+    let state: u32 = 0x9e37_79b9u32
+    let t: u64 = 0u64
+    while t < 3u64 {
+        let z: u64 = 0u64
+        while z < 24u64 {
+            let dz: f64 = z.to_f64() - 11.5f64
+            let y: u64 = 0u64
+            while y < 32u64 {
+                let dy: f64 = y.to_f64() - 15.5f64
+                let x: u64 = 0u64
+                while x < 32u64 {
+                    let dx: f64 = x.to_f64() - 15.5f64
+                    state = state ^ (state << 13u32)
+                    state = state ^ (state >> 17u32)
+                    state = state ^ (state << 5u32)
+                    let jitter: i32 = (state & 0x1fu32).to_i32() - 16i32
+                    let r2: f64 = (dx * dx) / 169.0f64 + (dy * dy) / 196.0f64 + (dz * dz) / 100.0f64
+                    let q_units: i32 = if r2 <= 1.0f64 {
+                        let tissue: i32 = if r2 > 0.64f64 { 640i32 } else { 1024i32 }
+                        let bold: i32 = if x >= 18u64 && x <= 24u64 && y >= 10u64 && y <= 18u64 && z >= 8u64 && z <= 15u64 {
+                            (t.to_i32() + 1i32) * 48i32
+                        } else {
+                            t.to_i32() * 8i32
+                        }
+                        let grad: i32 = ((x * 5u64 + y * 3u64 + z * 7u64) & 0xffu64).to_i32()
+                        tissue + bold + grad + jitter
+                    } else {
+                        jitter * 2i32
+                    }
+                    vals.push(q_units.to_f32() * 0.25f32)
+                    x += 1u64
+                }
+                y += 1u64
+            }
+            z += 1u64
+        }
+        t += 1u64
+    }
+    w.write_f32(vals.view_of())?
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_fixture_fnv1a_and_stats(buf: [u8]) -> (u64, VolumeStats) fails { NiftiError } {
+    let view: NiftiView = NiftiView.open_nifti1(buf)?
+    let m: NiftiMeta = view.meta
+    let h: u64 = TEST_FNV_OFFSET
+
+    let nd: u64 = m.ndim.to_u64()
+    h = fnv_mix(h, nd)
+    let i: u64 = 0u64
+    while i < nd {
+        h = fnv_mix(h, m.dims[i])
+        i += 1u64
+    }
+    h = fnv_mix(h, m.datatype.to_code().to_u16().to_u64())
+    h = fnv_mix(h, m.bitpix.to_u16().to_u64())
+    h = fnv_mix(h, m.vox_offset)
+    h = fnv_mix(h, m.scl_slope_f32.to_bits().to_u64())
+    h = fnv_mix(h, m.scl_inter_f32.to_bits().to_u64())
+    h = fnv_mix(h, m.qform_code.to_u16().to_u64())
+    h = fnv_mix(h, m.sform_code.to_u16().to_u64())
+    h = fnv_mix(h, m.xyzt_units.to_u8().to_u64())
+    h = fnv_mix(h, m.slice_code.to_u8().to_u64())
+    h = fnv_mix(h, m.intent_code.to_u16().to_u64())
+
+    i = 0u64
+    while i < 8u64 {
+        h = fnv_mix(h, m.pixdim[i].to_f32().to_bits().to_u64())
+        i += 1u64
+    }
+    h = fnv_mix(h, m.quatern_b.to_f32().to_bits().to_u64())
+    h = fnv_mix(h, m.quatern_c.to_f32().to_bits().to_u64())
+    h = fnv_mix(h, m.quatern_d.to_f32().to_bits().to_u64())
+    h = fnv_mix(h, m.qoffset_x.to_f32().to_bits().to_u64())
+    h = fnv_mix(h, m.qoffset_y.to_f32().to_bits().to_u64())
+    h = fnv_mix(h, m.qoffset_z.to_f32().to_bits().to_u64())
+    i = 0u64
+    while i < 4u64 { h = fnv_mix(h, m.srow_x[i].to_f32().to_bits().to_u64()); i += 1u64 }
+    i = 0u64
+    while i < 4u64 { h = fnv_mix(h, m.srow_y[i].to_f32().to_bits().to_u64()); i += 1u64 }
+    i = 0u64
+    while i < 4u64 { h = fnv_mix(h, m.srow_z[i].to_f32().to_bits().to_u64()); i += 1u64 }
+
+    h = fnv_bytes(h, view.descrip_bytes())
+    h = fnv_bytes(h, view.extender)
+    let ext_count: u64 = 0u64
+    let eit: ExtensionIter = view.extensions()
+    loop {
+        let .Some(ext) = eit.next()? else { break }
+        ext_count += 1u64
+        h = fnv_mix(h, ext.esize.to_u32().to_u64())
+        h = fnv_mix(h, ext.ecode.to_u32().to_u64())
+        h = fnv_mix(h, ext.data.len())
+        h = fnv_bytes(h, ext.data)
+    }
+    h = fnv_mix(h, ext_count)
+
+    let it: ScaledF32Iter = view.iter_scaled_f32()?
+    loop {
+        let .Some(scaled) = it.next() else { break }
+        h = (h ^ scaled.to_bits().to_u64()) * TEST_FNV_PRIME
+    }
+    h = fnv_mix(h, view.voxel_count)
+    let st: VolumeStats = view.compute_stats()?
+    (h, st)
+}
+
+test "budget_zero_alloc_full_295kib_4d_fixture_and_exact_fnv1a_oracle" {
+    let raw: Vec<u8> = build_synthetic_4d_brain_fixture()?
+    assert raw.len() == 295328u64
+
+    let (cs, st) = zero_alloc_fixture_fnv1a_and_stats(raw.view_of())?
+    assert cs == 0x75aa_9ad8_fd6a_3f83u64
+    assert cs == 8478759505233592195u64
+    assert st.count == 73728u64
+    assert st.finite_count == 73728u64
+    assert st.nonzero_count == 73728u64
+    assert st.min >= 12.0f64
+    assert st.max <= 220.0f64
+}
+
+// ---------------------------------------------------------------------------
+// 2. `std.Tape` Property Tests
+// ---------------------------------------------------------------------------
+
+priv fn draw_dyadic_f32(mut t: std.Tape) -> f32 {
+    let raw: i32 = t.pick(8001u64).to_i32() - 4000i32
+    raw.to_f32() * 0.25f32
+}
+
+priv fn draw_dyadic_f64(mut t: std.Tape) -> f64 {
+    let raw: i32 = t.pick(8001u64).to_i32() - 4000i32
+    raw.to_f64() * 0.125f64
+}
+
+test "property_nifti1_le_be_roundtrip_all_shapes_and_scaling" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..16u64 {
+        let endian: Endianness = if t.pick(2u64) == 0u64 { .Little } else { .Big }
+        let nx: i16 = 1i16 + t.pick(4u64).to_i16()
+        let ny: i16 = 1i16 + t.pick(4u64).to_i16()
+        let nz: i16 = 1i16 + t.pick(3u64).to_i16()
+        let n: u64 = nx.to_u64() * ny.to_u64() * nz.to_u64()
+
+        let h: Nifti1Header = Nifti1Header.default()
+        h.endianness = endian
+        h.dim = [3i16, nx, ny, nz, 1i16, 1i16, 1i16, 1i16]
+        let slope_sel: u64 = t.pick(3u64)
+        h.scl_slope = if slope_sel == 0u64 { 0.0f32 } else if slope_sel == 1u64 { 0.5f32 } else { -2.0f32 }
+        h.scl_inter = if slope_sel == 0u64 { 99.0f32 } else { 8.0f32 }
+
+        let w: Nifti1Writer = Nifti1Writer.new(h)
+        if t.pick(2u64) == 1u64 {
+            let ext_len: u64 = t.pick(20u64)
+            let ext_buf: Vec<u8> = Vec.with_capacity<u8>(ext_len)
+            let j: u64 = 0u64
+            while j < ext_len {
+                ext_buf.push(65u8 + t.pick(26u64).to_u8())
+                j += 1u64
+            }
+            w.add_extension(6i32, ext_buf.view_of())?
+        }
+
+        let vals: Vec<f32> = Vec.with_capacity<f32>(n)
+        let i: u64 = 0u64
+        while i < n {
+            vals.push(draw_dyadic_f32(mut t))
+            i += 1u64
+        }
+        let raw: Vec<u8> = w.write_f32(vals.view_of())?
+        let v: NiftiView = NiftiView.open_auto(raw.view_of())?
+        assert v.version() == .Nifti1 && v.endianness() == endian
+        assert v.voxel_count == n
+
+        let k: u64 = 0u64
+        while k < n {
+            let expected: f32 = if h.scl_slope == 0.0f32 { vals[k] } else { vals[k] * h.scl_slope + h.scl_inter }
+            assert v.get_f32_at(k)? == expected
+            k += 1u64
+        }
+    }
+}
+
+test "property_nifti2_le_be_and_gzip_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..12u64 {
+        let endian: Endianness = if t.pick(2u64) == 0u64 { .Little } else { .Big }
+        let use_gz: bool = t.pick(2u64) == 1u64
+        let nx: i64 = 1i64 + t.pick(3u64).to_i64()
+        let ny: i64 = 1i64 + t.pick(3u64).to_i64()
+        let nz: i64 = 1i64 + t.pick(2u64).to_i64()
+        let n: u64 = nx.to_u64() * ny.to_u64() * nz.to_u64()
+
+        let h: Nifti2Header = Nifti2Header.default()
+        h.endianness = endian
+        h.dim = [3i64, nx, ny, nz, 1i64, 1i64, 1i64, 1i64]
+        h.scl_slope = 0.5f64
+        h.scl_inter = -4.0f64
+
+        let w: Nifti2Writer = Nifti2Writer.new(h)
+        w.set_gzip(use_gz)
+        if t.pick(2u64) == 1u64 {
+            w.add_extension(32i32, std.bytes.of_str("nifti2-prop").view_of())?
+        }
+
+        let vals: Vec<f64> = Vec.with_capacity<f64>(n)
+        let i: u64 = 0u64
+        while i < n {
+            vals.push(draw_dyadic_f64(mut t))
+            i += 1u64
+        }
+        let encoded: Vec<u8> = w.write_f64(vals.view_of())?
+        assert is_gzip(encoded.view_of()) == use_gz
+
+        let owned: OwnedNifti = OwnedNifti.from_bytes(encoded.view_of())?
+        let v: NiftiView = owned.view()?
+        assert v.version() == .Nifti2 && v.endianness() == endian
+        let k: u64 = 0u64
+        while k < n {
+            assert v.get_f64_at(k)? == vals[k] * 0.5f64 - 4.0f64
+            k += 1u64
+        }
+    }
+}
+
+test "property_qform_determinant_and_orthogonality" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..32u64 {
+        // Sample (b, c, d) inside unit ball of radius <= 0.85 so a > 0 strictly
+        let b: f64 = (t.pick(101u64).to_f64() - 50.0f64) / 100.0f64
+        let c: f64 = (t.pick(101u64).to_f64() - 50.0f64) / 100.0f64
+        let d: f64 = (t.pick(101u64).to_f64() - 50.0f64) / 100.0f64
+        let qfac: f64 = if t.pick(2u64) == 0u64 { 1.0f64 } else { -1.0f64 }
+        let dx: f64 = 0.5f64 + t.pick(10u64).to_f64() * 0.5f64
+        let dy: f64 = 0.5f64 + t.pick(10u64).to_f64() * 0.5f64
+        let dz: f64 = 0.5f64 + t.pick(10u64).to_f64() * 0.5f64
+        let ox: f64 = (t.pick(201u64).to_f64() - 100.0f64)
+        let oy: f64 = (t.pick(201u64).to_f64() - 100.0f64)
+        let oz: f64 = (t.pick(201u64).to_f64() - 100.0f64)
+
+        let m: Mat4 = qform_to_mat4(b, c, d, ox, oy, oz, qfac, dx, dy, dz)?
+        // Determinant of R * diag(dx, dy, dz * qfac) MUST equal qfac * dx * dy * dz!
+        let want_det: f64 = qfac * dx * dy * dz
+        assert (m.det3() - want_det).abs() < 1.0e-10f64
+
+        // Column norms MUST equal (dx, dy, dz) and columns MUST be mutually orthogonal
+        let c0_sq: f64 = m.m[0u64] * m.m[0u64] + m.m[4u64] * m.m[4u64] + m.m[8u64] * m.m[8u64]
+        let c1_sq: f64 = m.m[1u64] * m.m[1u64] + m.m[5u64] * m.m[5u64] + m.m[9u64] * m.m[9u64]
+        let c2_sq: f64 = m.m[2u64] * m.m[2u64] + m.m[6u64] * m.m[6u64] + m.m[10u64] * m.m[10u64]
+        assert (c0_sq - dx * dx).abs() < 1.0e-10f64
+        assert (c1_sq - dy * dy).abs() < 1.0e-10f64
+        assert (c2_sq - dz * dz).abs() < 1.0e-10f64
+
+        let dot01: f64 = m.m[0u64] * m.m[1u64] + m.m[4u64] * m.m[5u64] + m.m[8u64] * m.m[9u64]
+        let dot02: f64 = m.m[0u64] * m.m[2u64] + m.m[4u64] * m.m[6u64] + m.m[8u64] * m.m[10u64]
+        let dot12: f64 = m.m[1u64] * m.m[2u64] + m.m[5u64] * m.m[6u64] + m.m[9u64] * m.m[10u64]
+        assert dot01.abs() < 1.0e-10f64
+        assert dot02.abs() < 1.0e-10f64
+        assert dot12.abs() < 1.0e-10f64
+
+        // Origin voxel (0, 0, 0) maps exactly to (ox, oy, oz)
+        let origin: Vec3 = m.voxel_to_world(0.0f64, 0.0f64, 0.0f64)
+        assert origin.x == ox && origin.y == oy && origin.z == oz
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Zero-Trap Fuzzing (Arbitrary & Mutated NIfTI-1 / NIfTI-2 Inputs)
+// ---------------------------------------------------------------------------
+
+test "fuzz_zero_traps_arbitrary_bytes_and_mutated_nifti1_nifti2" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let lim: NiftiLimits = NiftiLimits {
+        max_decompressed_bytes: 16384u64,
+        max_extensions: 16u32,
+        max_voxels: 4096u64,
+    }
+
+    // 1. Arbitrary random bytes never trap
+    for _ in 0u64..24u64 {
+        let len: u64 = t.pick(600u64)
+        let buf: Vec<u8> = Vec.with_capacity<u8>(len)
+        let i: u64 = 0u64
+        while i < len {
+            buf.push(t.pick(256u64).to_u8())
+            i += 1u64
+        }
+        let _ = try { Nifti1Header.parse(buf.view_of())? }
+        let _ = try { Nifti2Header.parse(buf.view_of())? }
+        let _ = try { NiftiView.open_auto_with_limits(buf.view_of(), lim)? }
+        let _ = try { OwnedNifti.from_bytes_with_limits(buf.view_of(), lim)? }
+    }
+
+    // 2. Mutated valid NIfTI-1 & NIfTI-2 buffers never trap
+    let base1: Vec<u8> = {
+        let w: Nifti1Writer = Nifti1Writer.new(Nifti1Header.default())
+        w.add_extension(6i32, std.bytes.of_str("fuzz1").view_of())?
+        w.write_f32([1.0f32])?
+    }
+    let base2: Vec<u8> = {
+        let w: Nifti2Writer = Nifti2Writer.new(Nifti2Header.default())
+        w.add_extension(6i32, std.bytes.of_str("fuzz2").view_of())?
+        w.write_f64([1.0f64])?
+    }
+
+    for _ in 0u64..32u64 {
+        let mut_buf: Vec<u8> = if t.pick(2u64) == 0u64 { base1.clone() } else { base2.clone() }
+        let flips: u64 = 1u64 + t.pick(8u64)
+        let f: u64 = 0u64
+        while f < flips {
+            let pos: u64 = t.pick(mut_buf.len())
+            mut_buf[pos] = t.pick(256u64).to_u8()
+            f += 1u64
+        }
+        let cut_len: u64 = t.pick(mut_buf.len() + 1u64)
+        let slice: [u8] = mut_buf.view_of()[0u64..cut_len]
+        let rv: Result<NiftiView, NiftiError> = try { NiftiView.open_auto_with_limits(slice, lim)? }
+        if rv is .Ok(view) {
+            let eit: ExtensionIter = view.extensions()
+            loop {
+                let r_ext: Result<Option<ExtensionView>, NiftiError> = try { eit.next()? }
+                match r_ext {
+                    .Ok(.Some(_)) => {},
+                    _ => break,
+                }
+            }
+            let _ = try { view.compute_stats()? }
+            let _ = try { view.best_affine()? }
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_stats_and_slices_wrapper(buf: [u8]) -> (VolumeStats, u64) fails { NiftiError } {
+    let v: NiftiView = NiftiView.open_auto(buf)?
+    let st: VolumeStats = v.compute_stats()?
+    let s_bytes: u64 = v.axial_slice_bytes(0u64, 0u64)?.len() + v.timepoint_bytes(0u64)?.len()
+    (st, s_bytes)
+}
+
+test "budget_zero_alloc_compute_stats_and_zero_copy_slices_4d" {
+    let h: Nifti1Header = Nifti1Header.default()
+    h.dim = [4i16, 4i16, 4i16, 2i16, 3i16, 1i16, 1i16, 1i16]
+    h.scl_slope = 0.25f32
+    h.scl_inter = 1.0f32
+    let vals: Vec<i16> = Vec.with_capacity<i16>(96u64)
+    let i: u64 = 0u64
+    while i < 96u64 {
+        vals.push((i.to_i16()) * 4i16)
+        i += 1u64
+    }
+    let w: Nifti1Writer = Nifti1Writer.new(h)
+    let raw: Vec<u8> = w.write_i16(vals.view_of())?
+
+    let (st, slen) = zero_alloc_stats_and_slices_wrapper(raw.view_of())?
+    assert st.count == 96u64 && st.finite_count == 96u64 && st.nonzero_count == 96u64
+    assert st.min == 1.0f64 && st.max == 96.0f64
+    // axial slice = 4*4*2 = 32B, timepoint = 4*4*2*2 = 64B => 96B
+    assert slen == 96u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_nifti2_header_and_affine_wrapper(buf: [u8]) -> (Nifti2Header, Vec3) fails { NiftiError } {
+    let hdr: Nifti2Header = Nifti2Header.parse(buf)?
+    let pt: Vec3 = hdr.voxel_to_world(3.0f64, 4.0f64, 5.0f64)?
+    (hdr, pt)
+}
+
+test "budget_zero_alloc_nifti2_header_parse_and_voxel_to_world" {
+    let h: Nifti2Header = Nifti2Header.default()
+    h.endianness = .Big
+    h.sform_code = 0i32
+    h.qform_code = 1i32
+    h.pixdim = [-1.0f64, 2.0f64, 2.0f64, 3.0f64, 1.0f64, 1.0f64, 1.0f64, 1.0f64]
+    h.qoffset_x = 10.0f64
+    h.qoffset_y = 20.0f64
+    h.qoffset_z = 30.0f64
+    let w: Nifti2Writer = Nifti2Writer.new(h)
+    let raw: Vec<u8> = w.write_f32([1.0f32])?
+
+    let (parsed, pt) = zero_alloc_nifti2_header_and_affine_wrapper(raw.view_of())?
+    assert parsed.endianness == .Big
+    assert pt.x == 16.0f64 && pt.y == 28.0f64 && pt.z == 15.0f64
+}
+
+test "property_nifti1_int16_and_uint8_le_be_roundtrip_and_stats" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..16u64 {
+        let endian: Endianness = if t.pick(2u64) == 0u64 { .Little } else { .Big }
+        let use_u8: bool = t.pick(2u64) == 0u64
+        let nx: i16 = 1i16 + t.pick(5u64).to_i16()
+        let ny: i16 = 1i16 + t.pick(5u64).to_i16()
+        let n: u64 = nx.to_u64() * ny.to_u64()
+
+        let h: Nifti1Header = Nifti1Header.default()
+        h.endianness = endian
+        h.dim = [2i16, nx, ny, 1i16, 1i16, 1i16, 1i16, 1i16]
+        h.scl_slope = 1.0f32
+        h.scl_inter = 0.0f32
+        let w: Nifti1Writer = Nifti1Writer.new(h)
+
+        if use_u8 {
+            let vals: Vec<u8> = Vec.with_capacity<u8>(n)
+            let expected_sum: f64 = 0.0f64
+            let i: u64 = 0u64
+            while i < n {
+                let b: u8 = t.pick(256u64).to_u8()
+                vals.push(b)
+                expected_sum = expected_sum + b.to_f64()
+                i += 1u64
+            }
+            let raw: Vec<u8> = w.write_u8(vals.view_of())?
+            let v: NiftiView = NiftiView.open_auto(raw.view_of())?
+            let st: VolumeStats = v.compute_stats()?
+            assert st.count == n && st.sum == expected_sum
+        } else {
+            let vals: Vec<i16> = Vec.with_capacity<i16>(n)
+            let expected_sum: f64 = 0.0f64
+            let i: u64 = 0u64
+            while i < n {
+                let s: i16 = (t.pick(2001u64).to_i32() - 1000i32).to_i16()
+                vals.push(s)
+                expected_sum = expected_sum + s.to_f64()
+                i += 1u64
+            }
+            let raw: Vec<u8> = w.write_i16(vals.view_of())?
+            let v: NiftiView = NiftiView.open_auto(raw.view_of())?
+            let st: VolumeStats = v.compute_stats()?
+            assert st.count == n && st.sum == expected_sum
+        }
+    }
+}
+
+test "fuzz_zero_traps_mutated_gzip_and_pair_streams" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let lim: NiftiLimits = NiftiLimits {
+        max_decompressed_bytes: 8192u64,
+        max_extensions: 8u32,
+        max_voxels: 1024u64,
+    }
+    let w: Nifti1Writer = Nifti1Writer.new(Nifti1Header.default())
+    w.set_gzip(true)
+    let gz_base: Vec<u8> = w.write_f32([3.5f32])?
+
+    for _ in 0u64..24u64 {
+        let mut_gz: Vec<u8> = gz_base.clone()
+        let flips: u64 = 1u64 + t.pick(5u64)
+        let f: u64 = 0u64
+        while f < flips {
+            let pos: u64 = t.pick(mut_gz.len())
+            mut_gz[pos] = t.pick(256u64).to_u8()
+            f += 1u64
+        }
+        let cut: u64 = t.pick(mut_gz.len() + 1u64)
+        let _ = try { OwnedNifti.from_bytes_with_limits(mut_gz.view_of()[0u64..cut], lim)? }
+        let _ = try { decompress_nii_gz(mut_gz.view_of()[0u64..cut], 8192u64)? }
+    }
+}

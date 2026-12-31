@@ -1,0 +1,705 @@
+/// Header parsing tests (NIfTI-1 348B LE/BE, NIfTI-2 540B LE/BE, upstream
+/// ground-truth vectors, auto-detection), all NIfTI enum codecs, TLV extension
+/// iteration, spatial affine transforms (`qform_to_mat4`, `sform_to_mat4`,
+/// `base_affine`, `voxel_to_world`), and strict error/bounds rejection.
+namespace nifti_neuro
+
+priv fn approx_eq_f64(a: f64, b: f64, tol: f64) -> bool {
+    (a - b).abs() <= tol
+}
+
+priv fn assert_mat4_approx(got: Mat4, want: Mat4, tol: f64) {
+    let i: u64 = 0u64
+    while i < 16u64 {
+        assert approx_eq_f64(got.m[i], want.m[i], tol)
+        i += 1u64
+    }
+}
+
+priv fn make_raw_nifti1_header(h: Nifti1Header) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(NIFTI1_HEADER_LEN)
+    serialize_nifti1_header(h, mut b)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn make_raw_nifti2_header(h: Nifti2Header) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(NIFTI2_HEADER_LEN)
+    serialize_nifti2_header(h, mut b)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+// ---------------------------------------------------------------------------
+// 1. NIfTI-1 LE & BE Header Tests (including upstream ground-truth vectors)
+// ---------------------------------------------------------------------------
+
+test "nifti1_header_le_full_fields_and_roundtrip" {
+    let h: Nifti1Header = Nifti1Header.default()
+    h.endianness = .Little
+    h.dim_info = DimInfo.to_byte(DimInfo { freq_dim: 1u8, phase_dim: 2u8, slice_dim: 3u8 })
+    h.dim = [4i16, 64i16, 64i16, 32i16, 10i16, 1i16, 1i16, 1i16]
+    h.intent_p1 = 1.5f32
+    h.intent_p2 = 2.5f32
+    h.intent_p3 = 3.5f32
+    h.intent_code = 4i16
+    h.datatype = 4i16
+    h.bitpix = 16i16
+    h.slice_start = 1i16
+    h.slice_end = 30i16
+    h.pixdim = [-1.0f32, 2.0f32, 2.0f32, 3.0f32, 2.5f32, 1.0f32, 1.0f32, 1.0f32]
+    h.vox_offset = 352.0f32
+    h.scl_slope = 0.25f32
+    h.scl_inter = -10.0f32
+    h.slice_code = 3u8
+    h.xyzt_units = pack_xyzt_units(.Mm, .Sec)
+    h.cal_min = -50.0f32
+    h.cal_max = 500.0f32
+    h.slice_duration = 0.0625f32
+    h.toffset = 1.25f32
+    h.set_descrip(std.bytes.of_str("T1w MPRAGE 3T").view_of())?
+    h.set_aux_file(std.bytes.of_str("mni_lut.txt").view_of())?
+    h.qform_code = 1i16
+    h.sform_code = 4i16
+    h.quatern_b = 0.0f32
+    h.quatern_c = 0.0f32
+    h.quatern_d = 0.5f32
+    h.qoffset_x = -90.0f32
+    h.qoffset_y = -126.0f32
+    h.qoffset_z = -72.0f32
+    h.srow_x = [-2.0f32, 0.0f32, 0.0f32, 90.0f32]
+    h.srow_y = [0.0f32, 2.0f32, 0.0f32, -126.0f32]
+    h.srow_z = [0.0f32, 0.0f32, 2.0f32, -72.0f32]
+
+    let raw: Vec<u8> = make_raw_nifti1_header(h)
+    assert raw.len() == 348u64
+
+    let probe: HeaderProbe = probe_header(raw.view_of())?
+    assert probe.version == .Nifti1
+    assert probe.endianness == .Little
+
+    let parsed: Nifti1Header = Nifti1Header.parse(raw.view_of())?
+    assert parsed == h
+    assert parsed.kind()? == .SingleFile
+    assert parsed.ndim()? == 4u8
+    assert parsed.data_type()? == .Int16
+    assert parsed.space_unit()? == .Mm
+    assert parsed.time_unit()? == .Sec
+    assert parsed.slice_order()? == .AltInc
+    assert parsed.intent()? == .Ftest
+    assert parsed.intent()?.is_statcode()
+    assert parsed.qform()? == .ScannerAnat
+    assert parsed.sform()? == .Mni152
+    assert parsed.dim_info_decoded() == DimInfo { freq_dim: 1u8, phase_dim: 2u8, slice_dim: 3u8 }
+    assert parsed.voxel_count()? == 64u64 * 64u64 * 32u64 * 10u64
+    assert parsed.voxel_offset_bytes()? == 352u64
+    assert parsed.volume_byte_len()? == 64u64 * 64u64 * 32u64 * 10u64 * 2u64
+}
+
+test "nifti1_header_be_auto_detect_and_upstream_avg152t1_vector" {
+    // Ground-truth header from upstream nifti-rs `avg152T1_LR_nifti.hdr` (Big-Endian, "ni1\0").
+    let h: Nifti1Header = Nifti1Header.default()
+    h.endianness = .Big
+    h.regular = 0x72u8
+    h.dim = [3i16, 91i16, 109i16, 91i16, 1i16, 1i16, 1i16, 1i16]
+    h.datatype = 2i16
+    h.bitpix = 8i16
+    h.pixdim = [0.0f32, 2.0f32, 2.0f32, 2.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32]
+    h.vox_offset = 0.0f32
+    h.scl_slope = 0.0f32
+    h.scl_inter = 0.0f32
+    h.xyzt_units = 10u8
+    h.cal_max = 255.0f32
+    h.cal_min = 0.0f32
+    h.set_descrip(std.bytes.of_str("FSL3.2beta").view_of())?
+    h.set_aux_file(std.bytes.of_str("none").view_of())?
+    h.qform_code = 0i16
+    h.sform_code = 4i16
+    h.srow_x = [-2.0f32, 0.0f32, 0.0f32, 90.0f32]
+    h.srow_y = [0.0f32, 2.0f32, 0.0f32, -126.0f32]
+    h.srow_z = [0.0f32, 0.0f32, 2.0f32, -72.0f32]
+    h.magic = [0x6eu8, 0x69u8, 0x31u8, 0x00u8] // "ni1\0"
+
+    let raw: Vec<u8> = make_raw_nifti1_header(h)
+    assert raw.len() == 348u64
+    // Verify Big-Endian sizeof_hdr bytes: 0x00, 0x00, 0x01, 0x5c
+    assert raw[0u64] == 0x00u8 && raw[1u64] == 0x00u8 && raw[2u64] == 0x01u8 && raw[3u64] == 0x5cu8
+
+    let probe: HeaderProbe = probe_header(raw.view_of())?
+    assert probe.version == .Nifti1
+    assert probe.endianness == .Big
+
+    let parsed: Nifti1Header = Nifti1Header.parse(raw.view_of())?
+    assert parsed == h
+    assert parsed.kind()? == .HeaderPair
+    assert parsed.data_type()? == .Uint8
+    assert parsed.space_unit()? == .Mm
+    assert parsed.time_unit()? == .Sec
+    assert parsed.sform()? == .Mni152
+    assert parsed.qform()? == .Unknown
+    assert parsed.voxel_count()? == 91u64 * 109u64 * 91u64
+    assert parsed.voxel_offset_bytes()? == 0u64
+
+    // fix() sets pixdim[0] = 0.0 -> 1.0
+    parsed.fix()
+    assert parsed.pixdim[0u64] == 1.0f32
+}
+
+// ---------------------------------------------------------------------------
+// 2. NIfTI-2 540B LE & BE Header Tests
+// ---------------------------------------------------------------------------
+
+test "nifti2_header_le_540b_full_fields_and_roundtrip" {
+    let h: Nifti2Header = Nifti2Header.default()
+    h.endianness = .Little
+    h.datatype = 64i16
+    h.bitpix = 64i16
+    h.dim = [4i64, 128i64, 128i64, 64i64, 5i64, 1i64, 1i64, 1i64]
+    h.intent_p1 = 10.25f64
+    h.intent_p2 = 20.5f64
+    h.intent_p3 = 30.75f64
+    h.pixdim = [1.0f64, 1.5f64, 1.5f64, 2.0f64, 0.72f64, 1.0f64, 1.0f64, 1.0f64]
+    h.vox_offset = 544i64
+    h.scl_slope = 2.0f64
+    h.scl_inter = -5.5f64
+    h.cal_max = 4095.0f64
+    h.cal_min = 0.0f64
+    h.slice_duration = 0.03125f64
+    h.toffset = 0.5f64
+    h.slice_start = 2i64
+    h.slice_end = 61i64
+    h.set_descrip(std.bytes.of_str("HCP NIfTI-2 64-bit Header").view_of())?
+    h.qform_code = 2i32
+    h.sform_code = 4i32
+    h.quatern_b = 0.0f64
+    h.quatern_c = 1.0f64
+    h.quatern_d = 0.0f64
+    h.qoffset_x = 12.5f64
+    h.qoffset_y = -18.25f64
+    h.qoffset_z = 33.75f64
+    h.srow_x = [1.5f64, 0.0f64, 0.0f64, -96.0f64]
+    h.srow_y = [0.0f64, 1.5f64, 0.0f64, -96.0f64]
+    h.srow_z = [0.0f64, 0.0f64, 2.0f64, -64.0f64]
+    h.slice_code = 5i32
+    h.xyzt_units = pack_xyzt_units(.Mm, .Msec).to_i32()
+    h.intent_code = 2001i32
+    h.dim_info = DimInfo.to_byte(DimInfo { freq_dim: 2u8, phase_dim: 1u8, slice_dim: 3u8 })
+
+    let raw: Vec<u8> = make_raw_nifti2_header(h)
+    assert raw.len() == 540u64
+
+    let probe: HeaderProbe = probe_header(raw.view_of())?
+    assert probe.version == .Nifti2
+    assert probe.endianness == .Little
+
+    let parsed: Nifti2Header = Nifti2Header.parse(raw.view_of())?
+    assert parsed == h
+    assert parsed.kind()? == .SingleFile
+    assert parsed.ndim()? == 4u8
+    assert parsed.data_type()? == .Float64
+    assert parsed.space_unit()? == .Mm
+    assert parsed.time_unit()? == .Msec
+    assert parsed.slice_order()? == .AltInc2
+    assert parsed.intent()? == .TimeSeries
+    assert !parsed.intent()?.is_statcode()
+    assert parsed.qform()? == .AlignedAnat
+    assert parsed.sform()? == .Mni152
+    assert parsed.voxel_count()? == 128u64 * 128u64 * 64u64 * 5u64
+    assert parsed.voxel_offset_bytes()? == 544u64
+    assert parsed.volume_byte_len()? == 128u64 * 128u64 * 64u64 * 5u64 * 8u64
+}
+
+test "nifti2_header_be_auto_detect_and_pair_magic" {
+    let h: Nifti2Header = Nifti2Header.default()
+    h.endianness = .Big
+    h.magic = [0x6eu8, 0x69u8, 0x32u8, 0x00u8, 0x0du8, 0x0au8, 0x1au8, 0x0au8] // "ni2\0\r\n\x1a\n"
+    h.datatype = 1024i16 // Int64
+    h.bitpix = 64i16
+    h.dim = [2i64, 32768i64, 64i64, 1i64, 1i64, 1i64, 1i64, 1i64] // Exceeds i16 max!
+    h.vox_offset = 0i64
+
+    let raw: Vec<u8> = make_raw_nifti2_header(h)
+    assert raw.len() == 540u64
+    // Verify Big-Endian sizeof_hdr 540 = 0x0000_021C
+    assert raw[0u64] == 0x00u8 && raw[1u64] == 0x00u8 && raw[2u64] == 0x02u8 && raw[3u64] == 0x1cu8
+
+    let probe: HeaderProbe = probe_header(raw.view_of())?
+    assert probe.version == .Nifti2
+    assert probe.endianness == .Big
+
+    let parsed: Nifti2Header = Nifti2Header.parse(raw.view_of())?
+    assert parsed == h
+    assert parsed.kind()? == .HeaderPair
+    assert parsed.data_type()? == .Int64
+    assert parsed.dim[1u64] == 32768i64
+    assert parsed.voxel_count()? == 32768u64 * 64u64
+    assert parsed.voxel_offset_bytes()? == 0u64
+}
+
+// ---------------------------------------------------------------------------
+// 3. All 16 NiftiType & Standard Enum Codecs
+// ---------------------------------------------------------------------------
+
+test "nifti_type_all_16_codes_and_enum_roundtrips" {
+    let codes: [i16; 16] = [
+        2i16, 4i16, 8i16, 16i16, 32i16, 64i16, 128i16, 256i16,
+        512i16, 768i16, 1024i16, 1280i16, 1536i16, 1792i16, 2048i16, 2304i16,
+    ]
+    let sizes: [u64; 16] = [
+        1u64, 2u64, 4u64, 4u64, 8u64, 8u64, 3u64, 1u64,
+        2u64, 4u64, 8u64, 8u64, 16u64, 16u64, 32u64, 4u64,
+    ]
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let dt: NiftiType = NiftiType.from_code(codes[i])?
+        assert dt.to_code() == codes[i]
+        assert dt.byte_size() == sizes[i]
+        assert dt.bitpix() == (sizes[i] * 8u64).to_i16()
+        i += 1u64
+    }
+    assert NiftiType.Float32.is_scalar() && NiftiType.Float32.is_floating()
+    assert NiftiType.Complex64.is_complex() && !NiftiType.Complex64.is_scalar()
+    assert NiftiType.Rgb24.is_rgb() && NiftiType.Rgba32.is_rgb()
+    assert !NiftiType.Float128.is_scalar() && NiftiType.Float128.is_floating()
+    assert NiftiType.Complex256.is_complex()
+
+    // Invalid datatype rejected
+    let bad_dt: Result<NiftiType, NiftiError> = try { NiftiType.from_code(99i16)? }
+    assert bad_dt.is_err()
+
+    // XForm 0..=5
+    let xf_i: i32 = 0i32
+    while xf_i <= 5i32 {
+        assert XForm.from_code(xf_i)?.to_code() == xf_i
+        xf_i += 1i32
+    }
+    let bad_xf: Result<XForm, NiftiError> = try { XForm.from_code(9i32)? }
+    assert bad_xf.is_err()
+
+    // SliceOrder 0..=6
+    let sl_i: i32 = 0i32
+    while sl_i <= 6i32 {
+        assert SliceOrder.from_code(sl_i)?.to_code() == sl_i.to_u8()
+        sl_i += 1i32
+    }
+
+    // Units & xyzt packing
+    let packed: u8 = pack_xyzt_units(.Micron, .Usec)
+    assert xyzt_space_unit(packed.to_i32())? == .Micron
+    assert xyzt_time_unit(packed.to_i32())? == .Usec
+
+    // Intents (statcode vs non-statcode)
+    assert Intent.from_code(2i32)?.is_statcode()
+    assert Intent.from_code(24i32)?.is_statcode()
+    assert !Intent.from_code(0i32)?.is_statcode()
+    assert !Intent.from_code(1002i32)?.is_statcode()
+    assert Intent.from_code(2018i32)? == .FslTopupField
+
+    // ExtensionCode classification
+    assert ExtensionCode.from_code(6i32) == .Comment
+    assert ExtensionCode.from_code(32i32) == .Cifti
+    assert ExtensionCode.from_code(999i32) == .Unknown { raw: 999i32 }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Spatial Affine Transforms (`qform`, `sform`, `base_affine`, `voxel_to_world`)
+// ---------------------------------------------------------------------------
+
+test "affine_qform_qfac_positive_and_negative_upstream_parity" {
+    // Case 1: Upstream nifti-rs `tests/affine.rs::qform` exact ground truth (qfac = -1.0, 180 deg around Y)
+    let h: Nifti1Header = Nifti1Header.default()
+    h.sform_code = 0i16
+    h.qform_code = 1i16
+    h.pixdim = [-1.0f32, 0.9375f32, 0.9375f32, 3.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    h.quatern_b = 0.0f32
+    h.quatern_c = 1.0f32
+    h.quatern_d = 0.0f32
+    h.qoffset_x = 59.557503f32
+    h.qoffset_y = 73.172f32
+    h.qoffset_z = 43.4291f32
+
+    let got: Mat4 = h.best_affine()?
+    let want: Mat4 = Mat4 {
+        m: [
+            -0.9375f64, 0.0f64,    0.0f64, 59.557503f64,
+            0.0f64,     0.9375f64, 0.0f64, 73.172f64,
+            0.0f64,     0.0f64,    3.0f64, 43.4291f64,
+            0.0f64,     0.0f64,    0.0f64, 1.0f64,
+        ],
+    }
+    assert_mat4_approx(got, want, 1.0e-5f64)
+    // det3 = (-0.9375) * 0.9375 * 3.0 (negative since qfac = -1 flips handedness of det(R)*dx*dy*dz!)
+    assert approx_eq_f64(got.det3(), -0.9375f64 * 0.9375f64 * 3.0f64, 1.0e-9f64)
+
+    // Case 2: qfac = +1.0, 90-degree rotation about Z: b=0, c=0, d=sqrt(0.5), a=sqrt(0.5)
+    let s2: f64 = 0.5f64.sqrt()
+    let m_pos: Mat4 = qform_to_mat4(0.0f64, 0.0f64, s2, 10.0f64, 20.0f64, 30.0f64, 1.0f64, 2.0f64, 3.0f64, 4.0f64)?
+    // R = [[0, -1, 0], [1, 0, 0], [0, 0, 1]], scaled by (2, 3, 4) -> [[0, -3, 0, 10], [2, 0, 0, 20], [0, 0, 4, 30]]
+    let want_pos: Mat4 = Mat4 {
+        m: [
+            0.0f64, -3.0f64, 0.0f64, 10.0f64,
+            2.0f64,  0.0f64, 0.0f64, 20.0f64,
+            0.0f64,  0.0f64, 4.0f64, 30.0f64,
+            0.0f64,  0.0f64, 0.0f64, 1.0f64,
+        ],
+    }
+    assert_mat4_approx(m_pos, want_pos, 1.0e-12f64)
+    assert approx_eq_f64(m_pos.det3(), 24.0f64, 1.0e-12f64)
+
+    // Verify voxel_to_world: voxel (1, 2, 3) -> (-3*2 + 10, 2*1 + 20, 4*3 + 30) = (4, 22, 42)
+    let w: Vec3 = m_pos.voxel_to_world(1.0f64, 2.0f64, 3.0f64)
+    assert approx_eq_f64(w.x, 4.0f64, 1.0e-12f64)
+    assert approx_eq_f64(w.y, 22.0f64, 1.0e-12f64)
+    assert approx_eq_f64(w.z, 42.0f64, 1.0e-12f64)
+
+    // Case 3: pixdim[0] == 0.0 treated as qfac = +1.0 per NIH nifti1_io.c
+    let m_zero_qfac: Mat4 = qform_to_mat4(0.0f64, 0.0f64, 0.0f64, 1.0f64, 2.0f64, 3.0f64, 0.0f64, 2.0f64, 2.0f64, 2.0f64)?
+    assert approx_eq_f64(m_zero_qfac.m[10u64], 2.0f64, 1.0e-12f64)
+}
+
+test "affine_sform_priority_base_fallback_and_qform_errors" {
+    // 1. Both sform_code and qform_code non-zero -> sform takes precedence
+    let h: Nifti1Header = Nifti1Header.default()
+    h.sform_code = 1i16
+    h.srow_x = [2.4f32, 0.0f32, 0.0f32, -114.5f32]
+    h.srow_y = [0.1f32, 2.4f32, 0.0f32, -97.25f32]
+    h.srow_z = [0.4f32, 0.4f32, 2.4f32, -89.0f32]
+    h.qform_code = 1i16
+    h.pixdim = [-1.0f32, 1.0f32, 1.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    h.quatern_c = 1.0f32
+    h.qoffset_x = 999.0f32
+
+    let m: Mat4 = h.best_affine()?
+    assert approx_eq_f64(m.get(0u64, 0u64)?, 2.4f64, 1.0e-5f64)
+    assert approx_eq_f64(m.get(0u64, 3u64)?, -114.5f64, 1.0e-5f64)
+    assert approx_eq_f64(m.get(2u64, 1u64)?, 0.4f64, 1.0e-5f64)
+
+    let pt: Vec3 = h.voxel_to_world(10.0f64, 5.0f64, 2.0f64)?
+    assert approx_eq_f64(pt.x, 2.4f64 * 10.0f64 - 114.5f64, 1.0e-4f64)
+
+    // 2. Method 1 base_affine fallback when both sform_code == 0 and qform_code == 0 (upstream tests/affine.rs)
+    let h2: Nifti1Header = Nifti1Header.default()
+    h2.dim = [3i16, 100i16, 100i16, 100i16, 0i16, 0i16, 0i16, 0i16]
+    h2.pixdim = [-1.0f32, 0.9f32, 0.9f32, 3.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    h2.sform_code = 0i16
+    h2.qform_code = 0i16
+    let m_base: Mat4 = h2.best_affine()?
+    assert approx_eq_f64(m_base.m[0u64], -0.9f64, 1.0e-5f64)
+    assert approx_eq_f64(m_base.m[3u64], 44.55f64, 1.0e-4f64)
+    assert approx_eq_f64(m_base.m[5u64], 0.9f64, 1.0e-5f64)
+    assert approx_eq_f64(m_base.m[7u64], -44.55f64, 1.0e-4f64)
+    assert approx_eq_f64(m_base.m[10u64], 3.0f64, 1.0e-5f64)
+    assert approx_eq_f64(m_base.m[11u64], -148.5f64, 1.0e-4f64)
+
+    // 3. Matrix identity multiplication
+    let id: Mat4 = Mat4.identity()
+    assert Mat4.mul(m, id) == m
+    assert Mat4.mul(id, m) == m
+
+    // 4. Invalid qform inputs rejected cleanly
+    let bad_neg_zoom: Result<Mat4, NiftiError> = try {
+        qform_to_mat4(0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64, -1.0f64, 1.0f64, 1.0f64)?
+    }
+    assert bad_neg_zoom.is_err()
+
+    let bad_norm: Result<Mat4, NiftiError> = try {
+        qform_to_mat4(0.9f64, 0.9f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64, 1.0f64, 1.0f64, 1.0f64)?
+    }
+    assert bad_norm.is_err()
+
+    // Tiny float overshoot within tolerance [-1e-5, 0) is safely renormalized
+    let near_unit: Mat4 = qform_to_mat4(0.0f64, 1.0000001f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64, 1.0f64, 1.0f64, 1.0f64)?
+    assert approx_eq_f64(near_unit.det3(), 1.0f64, 1.0e-6f64)
+}
+
+// ---------------------------------------------------------------------------
+// 5. TLV Extensions (`ExtensionIter`) LE & BE + Validation
+// ---------------------------------------------------------------------------
+
+test "tlv_extensions_le_and_be_iteration_and_validation" {
+    let endians: [Endianness; 2] = [.Little, .Big]
+    let ei: u64 = 0u64
+    while ei < 2u64 {
+        let h: Nifti1Header = Nifti1Header.default()
+        h.endianness = endians[ei]
+        h.dim = [3i16, 2i16, 2i16, 1i16, 1i16, 1i16, 1i16, 1i16]
+        let w: Nifti1Writer = Nifti1Writer.new(h)
+        w.add_extension(6i32, std.bytes.of_str("ScanComment").view_of())?
+        w.add_extension(32i32, std.bytes.of_str("<CIFTI Version=\"2\"/>").view_of())?
+        let raw: Vec<u8> = w.write_f32([1.0f32, 2.0f32, 3.0f32, 4.0f32])?
+
+        let view: NiftiView = NiftiView.open_auto(raw.view_of())?
+        assert view.has_extensions()
+        // ext1: align16(8 + 11) = 32; ext2: align16(8 + 20) = 32 => vox_offset = 352 + 64 = 416
+        assert view.voxel_offset() == 416u64
+
+        let it: ExtensionIter = view.extensions()
+        let .Some(e1) = it.next()? else { assert false; return }
+        assert e1.esize == 32i32
+        assert e1.ecode == 6i32
+        assert e1.code_kind() == .Comment
+        assert e1.data.len() == 24u64
+        assert slice_eq(e1.data_trimmed(), std.bytes.of_str("ScanComment").view_of())
+
+        let .Some(e2) = it.next()? else { assert false; return }
+        assert e2.esize == 32i32
+        assert e2.ecode == 32i32
+        assert e2.code_kind() == .Cifti
+        assert slice_eq(e2.data_trimmed(), std.bytes.of_str("<CIFTI Version=\"2\"/>").view_of())
+
+        let none_ext: Option<ExtensionView> = it.next()?
+        assert none_ext.is_none()
+
+        // Mutate esize to invalid non-multiple of 16 (e.g. 20) -> must fail InvalidExtension
+        let bad: Vec<u8> = raw.clone()
+        if endians[ei] == .Little {
+            bad[352u64] = 20u8
+            bad[353u64] = 0u8
+            bad[354u64] = 0u8
+            bad[355u64] = 0u8
+        } else {
+            bad[352u64] = 0u8
+            bad[353u64] = 0u8
+            bad[354u64] = 0u8
+            bad[355u64] = 20u8
+        }
+        let bv: NiftiView = NiftiView.open_auto(bad.view_of())?
+        let bit: ExtensionIter = bv.extensions()
+        let r_bad: Result<Option<ExtensionView>, NiftiError> = try { bit.next()? }
+        assert r_bad.is_err()
+
+        // Extension limit exceeded
+        let lim: NiftiLimits = NiftiLimits { max_extensions: 1u32 }
+        let lv: NiftiView = NiftiView.open_auto_with_limits(raw.view_of(), lim)?
+        let lit: ExtensionIter = lv.extensions()
+        let _ = lit.next()?
+        let r_lim: Result<Option<ExtensionView>, NiftiError> = try { lit.next()? }
+        assert r_lim.is_err()
+
+        ei += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Strict Error & Boundary Rejection Tests
+// ---------------------------------------------------------------------------
+
+test "reject_truncated_invalid_sizeof_hdr_and_invalid_magic" {
+    // Empty and short buffers
+    let r0: Result<Nifti1Header, NiftiError> = try { Nifti1Header.parse([])? }
+    assert r0.is_err()
+    let r1: Result<Nifti2Header, NiftiError> = try { Nifti2Header.parse([0u8; 348])? }
+    assert r1.is_err()
+
+    // Bad sizeof_hdr
+    let bad_sz: Vec<u8> = make_raw_nifti1_header(Nifti1Header.default())
+    bad_sz[0u64] = 0x99u8
+    let r2: Result<HeaderProbe, NiftiError> = try { probe_header(bad_sz.view_of())? }
+    assert r2.is_err()
+
+    // Bad magic on NIfTI-1
+    let bad_m1: Vec<u8> = make_raw_nifti1_header(Nifti1Header.default())
+    bad_m1[344u64] = 0x78u8
+    let r3: Result<Nifti1Header, NiftiError> = try { Nifti1Header.parse(bad_m1.view_of())? }
+    assert r3.is_err()
+
+    // Bad magic on NIfTI-2
+    let bad_m2: Vec<u8> = make_raw_nifti2_header(Nifti2Header.default())
+    bad_m2[11u64] = 0x00u8
+    let r4: Result<Nifti2Header, NiftiError> = try { Nifti2Header.parse(bad_m2.view_of())? }
+    assert r4.is_err()
+
+    // Version mismatch: NIfTI-2 passed to Nifti1Header.parse and vice versa
+    let ok2: Vec<u8> = make_raw_nifti2_header(Nifti2Header.default())
+    let r5: Result<Nifti1Header, NiftiError> = try { Nifti1Header.parse(ok2.view_of())? }
+    assert r5.is_err()
+    let ok1: Vec<u8> = make_raw_nifti1_header(Nifti1Header.default())
+    let r6: Result<Nifti2Header, NiftiError> = try { Nifti2Header.parse(ok1.view_of())? }
+    assert r6.is_err()
+}
+
+test "reject_bad_dims_bitpix_vox_offset_no_volume_and_truncation" {
+    // dim[0] = 0 and dim[0] = 8 rejected
+    let h0: Nifti1Header = Nifti1Header.default()
+    h0.dim[0u64] = 0i16
+    let r_d0: Result<Nifti1Header, NiftiError> = try { Nifti1Header.parse(make_raw_nifti1_header(h0).view_of())? }
+    assert r_d0.is_err()
+
+    let h8: Nifti1Header = Nifti1Header.default()
+    h8.dim[0u64] = 8i16
+    let r_d8: Result<Nifti1Header, NiftiError> = try { Nifti1Header.parse(make_raw_nifti1_header(h8).view_of())? }
+    assert r_d8.is_err()
+
+    // Zero active dimension rejected
+    let hz: Nifti1Header = Nifti1Header.default()
+    hz.dim = [3i16, 4i16, 0i16, 4i16, 1i16, 1i16, 1i16, 1i16]
+    let r_dz: Result<Nifti1Header, NiftiError> = try { Nifti1Header.parse(make_raw_nifti1_header(hz).view_of())? }
+    assert r_dz.is_err()
+
+    // Bitpix mismatch rejected
+    let hb: Nifti1Header = Nifti1Header.default()
+    hb.datatype = 16i16
+    hb.bitpix = 16i16
+    let r_bp: Result<Nifti1Header, NiftiError> = try { Nifti1Header.parse(make_raw_nifti1_header(hb).view_of())? }
+    assert r_bp.is_err()
+
+    // Single-file vox_offset < 352 rejected
+    let ho: Nifti1Header = Nifti1Header.default()
+    ho.vox_offset = 100.0f32
+    let buf_ho: Vec<u8> = make_raw_nifti1_header(ho)
+    buf_ho.push(0u8); buf_ho.push(0u8); buf_ho.push(0u8); buf_ho.push(0u8)
+    let r_off: Result<NiftiView, NiftiError> = try { NiftiView.open_nifti1(buf_ho.view_of())? }
+    assert r_off.is_err()
+
+    // Detached "ni1\0" opened via open_nifti1 fails NoVolumeData
+    let hp: Nifti1Header = Nifti1Header.default()
+    hp.magic = [0x6eu8, 0x69u8, 0x31u8, 0x00u8]
+    hp.vox_offset = 0.0f32
+    let r_pair: Result<NiftiView, NiftiError> = try { NiftiView.open_nifti1(make_raw_nifti1_header(hp).view_of())? }
+    assert r_pair.is_err()
+
+    // Truncated voxel payload rejected
+    let w: Nifti1Writer = Nifti1Writer.new(Nifti1Header.default())
+    let ok_vol: Vec<u8> = w.write_f32([42.0f32])?
+    let trunc_vol: [u8] = ok_vol.view_of()[0u64..(ok_vol.len() - 1u64)]
+    let r_trunc: Result<NiftiView, NiftiError> = try { NiftiView.open_nifti1(trunc_vol)? }
+    assert r_trunc.is_err()
+}
+
+test "nifti1_upstream_minimal_nii_big_endian_vector" {
+    // Port of upstream nifti-rs `tests/header.rs::minimal_nii` ground truth.
+    let h: Nifti1Header = Nifti1Header.default()
+    h.endianness = .Big
+    h.dim = [3i16, 64i16, 64i16, 10i16, 0i16, 0i16, 0i16, 0i16]
+    h.datatype = 2i16
+    h.bitpix = 8i16
+    h.pixdim = [0.0f32, 3.0f32, 3.0f32, 3.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    h.vox_offset = 352.0f32
+    h.scl_slope = 0.0f32
+    h.scl_inter = 0.0f32
+    h.qform_code = 0i16
+    h.sform_code = 0i16
+    h.srow_x = [0.0f32; 4]
+    h.srow_y = [0.0f32; 4]
+    h.srow_z = [0.0f32; 4]
+    h.magic = [0x6eu8, 0x2bu8, 0x31u8, 0x00u8]
+
+    let raw: Vec<u8> = make_raw_nifti1_header(h)
+    let parsed: Nifti1Header = Nifti1Header.parse(raw.view_of())?
+    assert parsed.endianness == .Big
+    assert parsed.kind()? == .SingleFile
+    assert parsed.data_type()? == .Uint8
+    assert parsed.intent()? == .None
+    assert parsed.space_unit()? == .Unknown && parsed.time_unit()? == .Unknown
+    assert parsed.slice_order()? == .Unknown
+    assert parsed.qform()? == .Unknown && parsed.sform()? == .Unknown
+    assert parsed.voxel_count()? == 64u64 * 64u64 * 10u64
+}
+
+test "nifti2_affine_qform_sform_and_base_fallback" {
+    // 1. NIfTI-2 sform takes priority over qform
+    let h: Nifti2Header = Nifti2Header.default()
+    h.sform_code = 4i32
+    h.srow_x = [-1.5f64, 0.0f64, 0.0f64, 90.0f64]
+    h.srow_y = [0.0f64, 1.5f64, 0.0f64, -126.0f64]
+    h.srow_z = [0.0f64, 0.0f64, 1.5f64, -72.0f64]
+    h.qform_code = 1i32
+    let sm: Mat4 = h.best_affine()?
+    assert approx_eq_f64(sm.m[0u64], -1.5f64, 1.0e-12f64)
+    let pt: Vec3 = h.voxel_to_world(10.0f64, 20.0f64, 30.0f64)?
+    assert approx_eq_f64(pt.x, 75.0f64, 1.0e-12f64)
+    assert approx_eq_f64(pt.y, -96.0f64, 1.0e-12f64)
+    assert approx_eq_f64(pt.z, -27.0f64, 1.0e-12f64)
+
+    // 2. NIfTI-2 qform used when sform_code == 0 (with qfac = -1.0)
+    h.sform_code = 0i32
+    h.qform_code = 1i32
+    h.pixdim = [-1.0f64, 2.0f64, 2.0f64, 4.0f64, 1.0f64, 1.0f64, 1.0f64, 1.0f64]
+    h.quatern_b = 0.0f64
+    h.quatern_c = 0.0f64
+    h.quatern_d = 0.0f64
+    h.qoffset_x = 5.0f64
+    h.qoffset_y = 6.0f64
+    h.qoffset_z = 7.0f64
+    let qm: Mat4 = h.best_affine()?
+    assert approx_eq_f64(qm.m[0u64], 2.0f64, 1.0e-12f64)
+    assert approx_eq_f64(qm.m[5u64], 2.0f64, 1.0e-12f64)
+    assert approx_eq_f64(qm.m[10u64], -4.0f64, 1.0e-12f64)
+    assert approx_eq_f64(qm.det3(), -16.0f64, 1.0e-12f64)
+
+    // 3. NIfTI-2 base_affine fallback when both sform_code == 0 and qform_code == 0
+    h.qform_code = 0i32
+    h.dim = [3i64, 11i64, 21i64, 31i64, 1i64, 1i64, 1i64, 1i64]
+    let bm: Mat4 = h.best_affine()?
+    assert approx_eq_f64(bm.m[0u64], -2.0f64, 1.0e-12f64)
+    assert approx_eq_f64(bm.m[3u64], 10.0f64, 1.0e-12f64)
+    assert approx_eq_f64(bm.m[7u64], -20.0f64, 1.0e-12f64)
+    assert approx_eq_f64(bm.m[11u64], -60.0f64, 1.0e-12f64)
+}
+
+test "extensions_extender_zero_skips_padding_between_header_and_vox_offset" {
+    // When extender[0] == 0 and vox_offset > 352, NiftiView skips cleanly to vox_offset and yields 0 extensions.
+    let h: Nifti1Header = Nifti1Header.default()
+    h.dim = [1i16, 2i16, 1i16, 1i16, 1i16, 1i16, 1i16, 1i16]
+    h.vox_offset = 400.0f32
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(408u64)
+    serialize_nifti1_header(h, mut out)
+    // 4B zero extender + 48B padding = 52 zero bytes up to offset 400
+    let p: u64 = 0u64
+    while p < 52u64 {
+        out.push_byte(0u8)
+        p += 1u64
+    }
+    push_f32_endian(mut out, 7.5f32, .Little)
+    push_f32_endian(mut out, -3.25f32, .Little)
+
+    let v: NiftiView = NiftiView.open_nifti1(out.view_of())?
+    assert !v.has_extensions()
+    assert v.voxel_offset() == 400u64
+    let eit: ExtensionIter = v.extensions()
+    assert eit.next()?.is_none()
+    assert v.get_f32_at(0u64)? == 7.5f32
+    assert v.get_f32_at(1u64)? == -3.25f32
+}
+
+test "header_descrip_aux_file_and_intent_name_zero_copy_slices" {
+    let h1: Nifti1Header = Nifti1Header.default()
+    h1.set_descrip(std.bytes.of_str("Motor Cortex Localizer").view_of())?
+    h1.set_aux_file(std.bytes.of_str("hot_metal.lut").view_of())?
+    let nm: Vec<u8> = std.bytes.of_str("Z_STAT")
+    let i: u64 = 0u64
+    while i < nm.len() {
+        h1.intent_name[i] = nm[i]
+        i += 1u64
+    }
+    let w1: Nifti1Writer = Nifti1Writer.new(h1)
+    let raw1: Vec<u8> = w1.write_f32([1.0f32])?
+    let v1: NiftiView = NiftiView.open_nifti1(raw1.view_of())?
+    assert v1.descrip_bytes().len() == 80u64
+    assert slice_eq(v1.descrip_trimmed(), std.bytes.of_str("Motor Cortex Localizer").view_of())
+    assert slice_eq(trim_nul_bytes(v1.aux_file_bytes()), std.bytes.of_str("hot_metal.lut").view_of())
+    assert slice_eq(trim_nul_bytes(v1.intent_name_bytes()), std.bytes.of_str("Z_STAT").view_of())
+
+    // Same for NIfTI-2
+    let h2: Nifti2Header = Nifti2Header.default()
+    h2.set_descrip(std.bytes.of_str("DTI Fractional Anisotropy").view_of())?
+    let w2: Nifti2Writer = Nifti2Writer.new(h2)
+    let raw2: Vec<u8> = w2.write_f32([0.75f32])?
+    let v2: NiftiView = NiftiView.open_nifti2(raw2.view_of())?
+    assert slice_eq(v2.descrip_trimmed(), std.bytes.of_str("DTI Fractional Anisotropy").view_of())
+}
+
+test "mat4_get_bounds_and_invalid_enum_codes" {
+    let id: Mat4 = Mat4.identity()
+    assert id.get(0u64, 0u64)? == 1.0f64
+    assert id.get(3u64, 3u64)? == 1.0f64
+    let r_row: Result<f64, NiftiError> = try { id.get(4u64, 0u64)? }
+    assert r_row.is_err()
+    let r_col: Result<f64, NiftiError> = try { id.get(0u64, 4u64)? }
+    assert r_col.is_err()
+
+    let r_unit: Result<Unit, NiftiError> = try { Unit.from_code(7u8)? }
+    assert r_unit.is_err()
+    let r_sl: Result<SliceOrder, NiftiError> = try { SliceOrder.from_code(99i32)? }
+    assert r_sl.is_err()
+    let r_int: Result<Intent, NiftiError> = try { Intent.from_code(9999i32)? }
+    assert r_int.is_err()
+}

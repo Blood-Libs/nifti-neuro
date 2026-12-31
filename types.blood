@@ -1,0 +1,651 @@
+/// Official NIH NIfTI-1 & NIfTI-2 standard enumerations and multi-channel voxel
+/// representations: all 16 `NiftiType` data codes, `XForm`, `Unit`, `SliceOrder`,
+/// `Intent`, `ExtensionCode`, `DimInfo`, `Rgb24`, `Rgba32`, `Complex64`, and
+/// `Complex128`.
+namespace nifti_neuro
+
+// ---------------------------------------------------------------------------
+// NIfTI Data Types (`DT_*` / `NIFTI_TYPE_*`)
+// ---------------------------------------------------------------------------
+
+/// Official NIH NIfTI-1 & NIfTI-2 voxel data type codes (`datatype` header field).
+@derive(Copy, Eq, Show)
+pub enum NiftiType {
+    /// `NIFTI_TYPE_UINT8 = 2` (8-bit unsigned integer, 1 byte).
+    Uint8
+    /// `NIFTI_TYPE_INT16 = 4` (16-bit signed integer, 2 bytes).
+    Int16
+    /// `NIFTI_TYPE_INT32 = 8` (32-bit signed integer, 4 bytes).
+    Int32
+    /// `NIFTI_TYPE_FLOAT32 = 16` (32-bit IEEE-754 float, 4 bytes).
+    Float32
+    /// `NIFTI_TYPE_COMPLEX64 = 32` (two 32-bit IEEE-754 floats, 8 bytes).
+    Complex64
+    /// `NIFTI_TYPE_FLOAT64 = 64` (64-bit IEEE-754 float, 8 bytes).
+    Float64
+    /// `NIFTI_TYPE_RGB24 = 128` (three 8-bit unsigned RGB channels, 3 bytes).
+    Rgb24
+    /// `NIFTI_TYPE_INT8 = 256` (8-bit signed integer, 1 byte).
+    Int8
+    /// `NIFTI_TYPE_UINT16 = 512` (16-bit unsigned integer, 2 bytes).
+    Uint16
+    /// `NIFTI_TYPE_UINT32 = 768` (32-bit unsigned integer, 4 bytes).
+    Uint32
+    /// `NIFTI_TYPE_INT64 = 1024` (64-bit signed integer, 8 bytes).
+    Int64
+    /// `NIFTI_TYPE_UINT64 = 1280` (64-bit unsigned integer, 8 bytes).
+    Uint64
+    /// `NIFTI_TYPE_FLOAT128 = 1536` (128-bit IEEE-754 binary128 float, 16 bytes).
+    Float128
+    /// `NIFTI_TYPE_COMPLEX128 = 1792` (two 64-bit IEEE-754 floats, 16 bytes).
+    Complex128
+    /// `NIFTI_TYPE_COMPLEX256 = 2048` (two 128-bit IEEE-754 floats, 32 bytes).
+    Complex256
+    /// `NIFTI_TYPE_RGBA32 = 2304` (four 8-bit unsigned RGBA channels, 4 bytes).
+    Rgba32
+}
+
+/// Decode a raw NIfTI `datatype` integer code into `NiftiType`.
+@inline(always)
+pub fn NiftiType.from_code(code: i16) -> NiftiType fails { NiftiError } {
+    match code {
+        2i16 => .Uint8,
+        4i16 => .Int16,
+        8i16 => .Int32,
+        16i16 => .Float32,
+        32i16 => .Complex64,
+        64i16 => .Float64,
+        128i16 => .Rgb24,
+        256i16 => .Int8,
+        512i16 => .Uint16,
+        768i16 => .Uint32,
+        1024i16 => .Int64,
+        1280i16 => .Uint64,
+        1536i16 => .Float128,
+        1792i16 => .Complex128,
+        2048i16 => .Complex256,
+        2304i16 => .Rgba32,
+        _ => fail .InvalidDataType { code },
+    }
+}
+
+/// Convert `NiftiType` back to its official NIfTI wire `i16` code.
+@inline(always)
+pub fn NiftiType.to_code(dt: NiftiType) -> i16 {
+    match dt {
+        .Uint8 => 2i16,
+        .Int16 => 4i16,
+        .Int32 => 8i16,
+        .Float32 => 16i16,
+        .Complex64 => 32i16,
+        .Float64 => 64i16,
+        .Rgb24 => 128i16,
+        .Int8 => 256i16,
+        .Uint16 => 512i16,
+        .Uint32 => 768i16,
+        .Int64 => 1024i16,
+        .Uint64 => 1280i16,
+        .Float128 => 1536i16,
+        .Complex128 => 1792i16,
+        .Complex256 => 2048i16,
+        .Rgba32 => 2304i16,
+    }
+}
+
+/// Element size in bytes for one voxel of this `NiftiType`.
+@inline(always)
+pub fn NiftiType.byte_size(dt: NiftiType) -> u64 {
+    match dt {
+        .Uint8 | .Int8 => 1u64,
+        .Int16 | .Uint16 => 2u64,
+        .Rgb24 => 3u64,
+        .Int32 | .Uint32 | .Float32 | .Rgba32 => 4u64,
+        .Int64 | .Uint64 | .Float64 | .Complex64 => 8u64,
+        .Float128 | .Complex128 => 16u64,
+        .Complex256 => 32u64,
+    }
+}
+
+/// Canonical `bitpix` value (`byte_size * 8`) for this `NiftiType`.
+@inline(always)
+pub fn NiftiType.bitpix(dt: NiftiType) -> i16 {
+    (dt.byte_size() * 8u64).to_i16()
+}
+
+/// Whether this `NiftiType` represents a single real scalar value per voxel
+/// decodable directly to `f32`/`f64`/`i16`.
+@inline(always)
+pub fn NiftiType.is_scalar(dt: NiftiType) -> bool {
+    match dt {
+        .Uint8 | .Int8 | .Uint16 | .Int16 | .Uint32 | .Int32 | .Uint64 | .Int64 | .Float32 | .Float64 => true,
+        _ => false,
+    }
+}
+
+/// Whether this `NiftiType` represents a complex pair `(re, im)`.
+@inline(always)
+pub fn NiftiType.is_complex(dt: NiftiType) -> bool {
+    match dt {
+        .Complex64 | .Complex128 | .Complex256 => true,
+        _ => false,
+    }
+}
+
+/// Whether this `NiftiType` represents unscaled RGB/RGBA color channels.
+@inline(always)
+pub fn NiftiType.is_rgb(dt: NiftiType) -> bool {
+    match dt {
+        .Rgb24 | .Rgba32 => true,
+        _ => false,
+    }
+}
+
+/// Whether this `NiftiType` is an IEEE-754 floating-point real type.
+@inline(always)
+pub fn NiftiType.is_floating(dt: NiftiType) -> bool {
+    match dt {
+        .Float32 | .Float64 | .Float128 => true,
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Spatial Transform Codes (`NIFTI_XFORM_*`)
+// ---------------------------------------------------------------------------
+
+/// NIfTI coordinate transformation meaning (`qform_code` / `sform_code`).
+@derive(Copy, Eq, Show)
+pub enum XForm {
+    /// `0` — Arbitrary coordinates (Method 1).
+    Unknown
+    /// `1` — Scanner-based anatomical coordinates.
+    ScannerAnat
+    /// `2` — Coordinates aligned to another file or anatomical truth.
+    AlignedAnat
+    /// `3` — Coordinates aligned to Talairach-Tournoux Atlas.
+    Talairach
+    /// `4` — MNI 152 normalized coordinates.
+    Mni152
+    /// `5` — Coordinates aligned to another standard template space.
+    TemplateOther
+}
+
+/// Decode a raw `qform_code` or `sform_code` integer into `XForm`.
+@inline(always)
+pub fn XForm.from_code(code: i32) -> XForm fails { NiftiError } {
+    match code {
+        0i32 => .Unknown,
+        1i32 => .ScannerAnat,
+        2i32 => .AlignedAnat,
+        3i32 => .Talairach,
+        4i32 => .Mni152,
+        5i32 => .TemplateOther,
+        _ => fail .InvalidCode { code },
+    }
+}
+
+/// Convert `XForm` to its wire integer code (`0..=5`).
+@inline(always)
+pub fn XForm.to_code(xf: XForm) -> i32 {
+    match xf {
+        .Unknown => 0i32,
+        .ScannerAnat => 1i32,
+        .AlignedAnat => 2i32,
+        .Talairach => 3i32,
+        .Mni152 => 4i32,
+        .TemplateOther => 5i32,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Spatial & Temporal Units (`NIFTI_UNITS_*`)
+// ---------------------------------------------------------------------------
+
+/// NIfTI spatial and temporal measurement units (`xyzt_units` bitfield).
+@derive(Copy, Eq, Show)
+pub enum Unit {
+    /// `0` — Unspecified units.
+    Unknown
+    /// `1` — Meters (`pixdim[1..4]`).
+    Meter
+    /// `2` — Millimeters (`pixdim[1..4]`).
+    Mm
+    /// `3` — Micrometers (`pixdim[1..4]`).
+    Micron
+    /// `8` — Seconds (`pixdim[4]`).
+    Sec
+    /// `16` — Milliseconds (`pixdim[4]`).
+    Msec
+    /// `24` — Microseconds (`pixdim[4]`).
+    Usec
+    /// `32` — Hertz (spectral).
+    Hz
+    /// `40` — Parts per million (spectral).
+    Ppm
+    /// `48` — Radians per second (spectral).
+    Rads
+}
+
+/// Decode a raw spatial or temporal unit code (masked from `xyzt_units`).
+@inline(always)
+pub fn Unit.from_code(code: u8) -> Unit fails { NiftiError } {
+    match code {
+        0u8 => .Unknown,
+        1u8 => .Meter,
+        2u8 => .Mm,
+        3u8 => .Micron,
+        8u8 => .Sec,
+        16u8 => .Msec,
+        24u8 => .Usec,
+        32u8 => .Hz,
+        40u8 => .Ppm,
+        48u8 => .Rads,
+        _ => fail .InvalidCode { code: code.to_i32() },
+    }
+}
+
+/// Convert `Unit` to its NIfTI wire byte value.
+@inline(always)
+pub fn Unit.to_code(u: Unit) -> u8 {
+    match u {
+        .Unknown => 0u8,
+        .Meter => 1u8,
+        .Mm => 2u8,
+        .Micron => 3u8,
+        .Sec => 8u8,
+        .Msec => 16u8,
+        .Usec => 24u8,
+        .Hz => 32u8,
+        .Ppm => 40u8,
+        .Rads => 48u8,
+    }
+}
+
+/// Pack spatial (`bits 0..3`) and temporal (`bits 3..6`) units into `xyzt_units`.
+@inline(always)
+pub fn pack_xyzt_units(space: Unit, time: Unit) -> u8 {
+    (space.to_code() & 0x07u8) | (time.to_code() & 0x38u8)
+}
+
+/// Decode spatial unit from `xyzt_units & 0x07`.
+@inline(always)
+pub fn xyzt_space_unit(xyzt_units: i32) -> Unit fails { NiftiError } {
+    Unit.from_code((xyzt_units & 0x07i32).to_u8())?
+}
+
+/// Decode temporal unit from `xyzt_units & 0x38`.
+@inline(always)
+pub fn xyzt_time_unit(xyzt_units: i32) -> Unit fails { NiftiError } {
+    Unit.from_code((xyzt_units & 0x38i32).to_u8())?
+}
+
+// ---------------------------------------------------------------------------
+// Slice Timing Order (`NIFTI_SLICE_*`)
+// ---------------------------------------------------------------------------
+
+/// MRI slice acquisition ordering (`slice_code` header field).
+@derive(Copy, Eq, Show)
+pub enum SliceOrder {
+    /// `0` — Unknown slice order.
+    Unknown
+    /// `1` — Sequential increasing.
+    SeqInc
+    /// `2` — Sequential decreasing.
+    SeqDec
+    /// `3` — Alternating increasing (starting at slice 0).
+    AltInc
+    /// `4` — Alternating decreasing (starting at last slice).
+    AltDec
+    /// `5` — Alternating increasing #2 (starting at slice 1).
+    AltInc2
+    /// `6` — Alternating decreasing #2 (starting at second-to-last slice).
+    AltDec2
+}
+
+/// Decode `slice_code` into `SliceOrder`.
+@inline(always)
+pub fn SliceOrder.from_code(code: i32) -> SliceOrder fails { NiftiError } {
+    match code {
+        0i32 => .Unknown,
+        1i32 => .SeqInc,
+        2i32 => .SeqDec,
+        3i32 => .AltInc,
+        4i32 => .AltDec,
+        5i32 => .AltInc2,
+        6i32 => .AltDec2,
+        _ => fail .InvalidCode { code },
+    }
+}
+
+/// Convert `SliceOrder` to its wire code (`0..=6`).
+@inline(always)
+pub fn SliceOrder.to_code(s: SliceOrder) -> u8 {
+    match s {
+        .Unknown => 0u8,
+        .SeqInc => 1u8,
+        .SeqDec => 2u8,
+        .AltInc => 3u8,
+        .AltDec => 4u8,
+        .AltInc2 => 5u8,
+        .AltDec2 => 6u8,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Statistical & Semantic Intent Codes (`NIFTI_INTENT_*`)
+// ---------------------------------------------------------------------------
+
+/// Official NIH NIfTI-1 / NIfTI-2 / GIFTI / FSL `intent_code` enumeration.
+@derive(Copy, Eq, Show)
+pub enum Intent {
+    None
+    Correl
+    Ttest
+    Ftest
+    Zscore
+    Chisq
+    Beta
+    Binom
+    Gamma
+    Poisson
+    Normal
+    FtestNonc
+    ChisqNonc
+    Logistic
+    Laplace
+    Uniform
+    TtestNonc
+    Weibull
+    Chi
+    Invgauss
+    Extval
+    Pval
+    Logpval
+    Log10pval
+    Estimate
+    Label
+    Neuroname
+    Genmatrix
+    Symmatrix
+    Dispvect
+    Vector
+    Pointset
+    Triangle
+    Quaternion
+    Dimless
+    TimeSeries
+    NodeIndex
+    RgbVector
+    RgbaVector
+    Shape
+    FslFnirtDisplacementField
+    FslCubicSplineCoefficients
+    FslDctCoefficients
+    FslQuadraticSplineCoefficients
+    FslTopupCubicSplineCoefficients
+    FslTopupQuadraticSplineCoefficients
+    FslTopupField
+}
+
+/// Decode `intent_code` into `Intent`.
+pub fn Intent.from_code(code: i32) -> Intent fails { NiftiError } {
+    match code {
+        0i32 => .None,
+        2i32 => .Correl,
+        3i32 => .Ttest,
+        4i32 => .Ftest,
+        5i32 => .Zscore,
+        6i32 => .Chisq,
+        7i32 => .Beta,
+        8i32 => .Binom,
+        9i32 => .Gamma,
+        10i32 => .Poisson,
+        11i32 => .Normal,
+        12i32 => .FtestNonc,
+        13i32 => .ChisqNonc,
+        14i32 => .Logistic,
+        15i32 => .Laplace,
+        16i32 => .Uniform,
+        17i32 => .TtestNonc,
+        18i32 => .Weibull,
+        19i32 => .Chi,
+        20i32 => .Invgauss,
+        21i32 => .Extval,
+        22i32 => .Pval,
+        23i32 => .Logpval,
+        24i32 => .Log10pval,
+        1001i32 => .Estimate,
+        1002i32 => .Label,
+        1003i32 => .Neuroname,
+        1004i32 => .Genmatrix,
+        1005i32 => .Symmatrix,
+        1006i32 => .Dispvect,
+        1007i32 => .Vector,
+        1008i32 => .Pointset,
+        1009i32 => .Triangle,
+        1010i32 => .Quaternion,
+        1011i32 => .Dimless,
+        2001i32 => .TimeSeries,
+        2002i32 => .NodeIndex,
+        2003i32 => .RgbVector,
+        2004i32 => .RgbaVector,
+        2005i32 => .Shape,
+        2006i32 => .FslFnirtDisplacementField,
+        2007i32 => .FslCubicSplineCoefficients,
+        2008i32 => .FslDctCoefficients,
+        2009i32 => .FslQuadraticSplineCoefficients,
+        2016i32 => .FslTopupCubicSplineCoefficients,
+        2017i32 => .FslTopupQuadraticSplineCoefficients,
+        2018i32 => .FslTopupField,
+        _ => fail .InvalidCode { code },
+    }
+}
+
+/// Convert `Intent` to its numeric NIfTI `intent_code`.
+pub fn Intent.to_code(intent: Intent) -> i32 {
+    match intent {
+        .None => 0i32,
+        .Correl => 2i32,
+        .Ttest => 3i32,
+        .Ftest => 4i32,
+        .Zscore => 5i32,
+        .Chisq => 6i32,
+        .Beta => 7i32,
+        .Binom => 8i32,
+        .Gamma => 9i32,
+        .Poisson => 10i32,
+        .Normal => 11i32,
+        .FtestNonc => 12i32,
+        .ChisqNonc => 13i32,
+        .Logistic => 14i32,
+        .Laplace => 15i32,
+        .Uniform => 16i32,
+        .TtestNonc => 17i32,
+        .Weibull => 18i32,
+        .Chi => 19i32,
+        .Invgauss => 20i32,
+        .Extval => 21i32,
+        .Pval => 22i32,
+        .Logpval => 23i32,
+        .Log10pval => 24i32,
+        .Estimate => 1001i32,
+        .Label => 1002i32,
+        .Neuroname => 1003i32,
+        .Genmatrix => 1004i32,
+        .Symmatrix => 1005i32,
+        .Dispvect => 1006i32,
+        .Vector => 1007i32,
+        .Pointset => 1008i32,
+        .Triangle => 1009i32,
+        .Quaternion => 1010i32,
+        .Dimless => 1011i32,
+        .TimeSeries => 2001i32,
+        .NodeIndex => 2002i32,
+        .RgbVector => 2003i32,
+        .RgbaVector => 2004i32,
+        .Shape => 2005i32,
+        .FslFnirtDisplacementField => 2006i32,
+        .FslCubicSplineCoefficients => 2007i32,
+        .FslDctCoefficients => 2008i32,
+        .FslQuadraticSplineCoefficients => 2009i32,
+        .FslTopupCubicSplineCoefficients => 2016i32,
+        .FslTopupQuadraticSplineCoefficients => 2017i32,
+        .FslTopupField => 2018i32,
+    }
+}
+
+/// Whether this `Intent` represents a statistical distribution (`2..=24`).
+@inline(always)
+pub fn Intent.is_statcode(intent: Intent) -> bool {
+    let c: i32 = intent.to_code()
+    c >= 2i32 && c <= 24i32
+}
+
+// ---------------------------------------------------------------------------
+// Extension Codes (`NIFTI_ECODE_*`)
+// ---------------------------------------------------------------------------
+
+/// Well-known NIfTI TLV extension codes (`ecode`).
+@derive(Copy, Eq, Show)
+pub enum ExtensionCode {
+    Ignore
+    Dicom
+    Afni
+    Comment
+    Xcede
+    JimDimInfo
+    WorkflowFweds
+    Freesurfer
+    Pypickle
+    MindIdent
+    BValue
+    SphericalDirection
+    DtComponent
+    ShcDegreeOrder
+    Voxbo
+    Caret
+    Cifti
+    VariableFrameTiming
+    Eval
+    Matlab
+    Quantiphyse
+    Mrs
+    Unknown { pub raw: i32 }
+}
+
+/// Classify a raw `ecode` into `ExtensionCode`.
+pub fn ExtensionCode.from_code(raw: i32) -> ExtensionCode {
+    match raw {
+        0i32 => .Ignore,
+        2i32 => .Dicom,
+        4i32 => .Afni,
+        6i32 => .Comment,
+        8i32 => .Xcede,
+        10i32 => .JimDimInfo,
+        12i32 => .WorkflowFweds,
+        14i32 => .Freesurfer,
+        16i32 => .Pypickle,
+        18i32 => .MindIdent,
+        20i32 => .BValue,
+        22i32 => .SphericalDirection,
+        24i32 => .DtComponent,
+        26i32 => .ShcDegreeOrder,
+        28i32 => .Voxbo,
+        30i32 => .Caret,
+        32i32 => .Cifti,
+        34i32 => .VariableFrameTiming,
+        38i32 => .Eval,
+        40i32 => .Matlab,
+        42i32 => .Quantiphyse,
+        44i32 => .Mrs,
+        _ => .Unknown { raw },
+    }
+}
+
+/// Convert `ExtensionCode` back to its wire `i32` code.
+pub fn ExtensionCode.to_code(ec: ExtensionCode) -> i32 {
+    match ec {
+        .Ignore => 0i32,
+        .Dicom => 2i32,
+        .Afni => 4i32,
+        .Comment => 6i32,
+        .Xcede => 8i32,
+        .JimDimInfo => 10i32,
+        .WorkflowFweds => 12i32,
+        .Freesurfer => 14i32,
+        .Pypickle => 16i32,
+        .MindIdent => 18i32,
+        .BValue => 20i32,
+        .SphericalDirection => 22i32,
+        .DtComponent => 24i32,
+        .ShcDegreeOrder => 26i32,
+        .Voxbo => 28i32,
+        .Caret => 30i32,
+        .Cifti => 32i32,
+        .VariableFrameTiming => 34i32,
+        .Eval => 38i32,
+        .Matlab => 40i32,
+        .Quantiphyse => 42i32,
+        .Mrs => 44i32,
+        .Unknown { raw } => raw,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MRI Acquisition DimInfo & Multi-Channel Voxel Types
+// ---------------------------------------------------------------------------
+
+/// Decoded `dim_info` byte identifying MRI frequency, phase, and slice axes (`1..=3`, or `0` = unset).
+@derive(Copy, Eq, Show)
+pub struct DimInfo {
+    pub freq_dim: u8,
+    pub phase_dim: u8,
+    pub slice_dim: u8,
+}
+
+/// Decode the packed `dim_info` byte (`freq = bits 0..2`, `phase = bits 2..4`, `slice = bits 4..6`).
+@inline(always)
+pub fn DimInfo.from_byte(b: u8) -> DimInfo {
+    DimInfo {
+        freq_dim: b & 0x03u8,
+        phase_dim: (b >> 2u8) & 0x03u8,
+        slice_dim: (b >> 4u8) & 0x03u8,
+    }
+}
+
+/// Pack `DimInfo` back into the `dim_info` header byte.
+@inline(always)
+pub fn DimInfo.to_byte(info: DimInfo) -> u8 {
+    (info.freq_dim & 0x03u8) | ((info.phase_dim & 0x03u8) << 2u8) | ((info.slice_dim & 0x03u8) << 4u8)
+}
+
+/// 24-bit RGB voxel (`NIFTI_TYPE_RGB24 = 128`, never scaled by `scl_slope`/`scl_inter`).
+@derive(Copy, Eq, Show)
+pub struct Rgb24 {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+}
+
+/// 32-bit RGBA voxel (`NIFTI_TYPE_RGBA32 = 2304`, never scaled by `scl_slope`/`scl_inter`).
+@derive(Copy, Eq, Show)
+pub struct Rgba32 {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub a: u8,
+}
+
+/// 64-bit single-precision complex voxel (`NIFTI_TYPE_COMPLEX64 = 32`).
+@derive(Copy, Eq, Show)
+pub struct Complex64 {
+    pub re: f32,
+    pub im: f32,
+}
+
+/// 128-bit double-precision complex voxel (`NIFTI_TYPE_COMPLEX128 = 1792`).
+@derive(Copy, Eq, Show)
+pub struct Complex128 {
+    pub re: f64,
+    pub im: f64,
+}

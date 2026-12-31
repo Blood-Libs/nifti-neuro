@@ -1,0 +1,1004 @@
+/// Zero-allocation `@derive(Copy)` NIfTI-1 & NIfTI-2 volume views (`NiftiView`),
+/// Fortran column-major 3D/4D/N-D indexing, `scl_slope`/`scl_inter` voxel scaling,
+/// zero-copy axial slice & timepoint slices, zero-alloc volumetric statistics
+/// (`VolumeStats` proven under `@budget(max_heap_allocs: 0)`), and optional
+/// `.nii.gz` gzip decompression via `std.compress.gzip`.
+namespace nifti_neuro
+
+// ---------------------------------------------------------------------------
+// Volumetric Statistics Result (`@derive(Copy)`)
+// ---------------------------------------------------------------------------
+
+/// Summary statistics over a scalar NIfTI volume computed with 0 heap allocations.
+@derive(Copy, Eq, Show)
+pub struct VolumeStats {
+    /// Total number of voxels visited.
+    pub count: u64,
+    /// Number of finite voxels whose scaled value is not `0.0`.
+    pub nonzero_count: u64,
+    /// Number of finite (non-NaN, non-Inf) voxels included in `min`/`max`/`sum`/`mean`.
+    pub finite_count: u64,
+    /// Minimum finite scaled voxel value (`0.0` if `finite_count == 0`).
+    pub min: f64,
+    /// Maximum finite scaled voxel value (`0.0` if `finite_count == 0`).
+    pub max: f64,
+    /// Sum of finite scaled voxel values.
+    pub sum: f64,
+    /// Arithmetic mean (`sum / finite_count`, or `0.0` if `finite_count == 0`).
+    pub mean: f64,
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Volume View (`@derive(Copy)`)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation `@derive(Copy)` view over a validated NIfTI-1 or NIfTI-2
+/// in-memory volume buffer (`open_nifti1`, `open_nifti2`, `open_auto`, `open_pair`).
+@derive(Copy)
+pub struct NiftiView {
+    priv hdr_raw: [u8],
+    priv data_raw: [u8],
+    pub meta: NiftiMeta,
+    pub extender: [u8; 4],
+    priv ext_start: u64,
+    priv ext_end: u64,
+    priv max_extensions: u32,
+    pub voxel_count: u64,
+    pub data_byte_len: u64,
+}
+
+/// Internal helper validating dimensions, voxel limits, extender, and payload bounds.
+priv fn build_single_view(
+    buf: [u8],
+    meta: NiftiMeta,
+    hdr_len: u64,
+    limits: NiftiLimits,
+) -> NiftiView fails { NiftiError } {
+    if meta.kind != .SingleFile {
+        fail .NoVolumeData
+    }
+
+    let total_voxels: u64 = 1u64
+    let i: u64 = 0u64
+    while i < meta.ndim.to_u64() {
+        total_voxels = checked_mul_u64(total_voxels, meta.dims[i])?
+        if total_voxels > limits.max_voxels {
+            fail .VoxelCountLimitExceeded { count: total_voxels, max: limits.max_voxels }
+        }
+        i += 1u64
+    }
+
+    let data_bytes: u64 = checked_mul_u64(total_voxels, meta.datatype.byte_size())?
+    let ext_start: u64 = hdr_len + NIFTI_EXTENDER_LEN
+    if meta.vox_offset < ext_start || meta.vox_offset > buf.len() {
+        fail .InvalidVoxOffset { offset: meta.vox_offset.to_i64(), min_offset: ext_start }
+    }
+
+    let extender: [u8; 4] = [
+        buf[hdr_len],
+        buf[hdr_len + 1u64],
+        buf[hdr_len + 2u64],
+        buf[hdr_len + 3u64],
+    ]
+    let ext_end: u64 = if extender[0u64] != 0u8 { meta.vox_offset } else { ext_start }
+
+    let avail_data: u64 = buf.len() - meta.vox_offset
+    if avail_data < data_bytes {
+        fail .VolumeTruncated { needed: data_bytes, available: avail_data }
+    }
+
+    let data_end: u64 = checked_add_u64(meta.vox_offset, data_bytes)?
+    NiftiView {
+        hdr_raw: buf[0u64..meta.vox_offset],
+        data_raw: buf[meta.vox_offset..data_end],
+        meta,
+        extender,
+        ext_start,
+        ext_end,
+        max_extensions: limits.max_extensions,
+        voxel_count: total_voxels,
+        data_byte_len: data_bytes,
+    }
+}
+
+/// Open a single-file NIfTI-1 (`.nii`) buffer with zero heap allocations.
+pub fn NiftiView.open_nifti1(buf: [u8]) -> NiftiView fails { NiftiError } {
+    NiftiView.open_nifti1_with_limits(buf, NiftiLimits.default())?
+}
+
+/// Open a single-file NIfTI-1 (`.nii`) buffer with explicit `NiftiLimits`.
+pub fn NiftiView.open_nifti1_with_limits(buf: [u8], limits: NiftiLimits) -> NiftiView fails { NiftiError } {
+    let meta: NiftiMeta = parse_nifti1_meta(buf)?
+    build_single_view(buf, meta, NIFTI1_HEADER_LEN, limits)?
+}
+
+/// Open a single-file NIfTI-2 (`.nii`) buffer with zero heap allocations.
+pub fn NiftiView.open_nifti2(buf: [u8]) -> NiftiView fails { NiftiError } {
+    NiftiView.open_nifti2_with_limits(buf, NiftiLimits.default())?
+}
+
+/// Open a single-file NIfTI-2 (`.nii`) buffer with explicit `NiftiLimits`.
+pub fn NiftiView.open_nifti2_with_limits(buf: [u8], limits: NiftiLimits) -> NiftiView fails { NiftiError } {
+    let meta: NiftiMeta = parse_nifti2_meta(buf)?
+    build_single_view(buf, meta, NIFTI2_HEADER_LEN, limits)?
+}
+
+/// Auto-detect NIfTI-1 vs NIfTI-2 and Little-Endian vs Big-Endian via `sizeof_hdr`
+/// and open a zero-alloc `NiftiView`.
+pub fn NiftiView.open_auto(buf: [u8]) -> NiftiView fails { NiftiError } {
+    NiftiView.open_auto_with_limits(buf, NiftiLimits.default())?
+}
+
+/// Auto-detect NIfTI-1/2 and LE/BE with explicit `NiftiLimits`.
+pub fn NiftiView.open_auto_with_limits(buf: [u8], limits: NiftiLimits) -> NiftiView fails { NiftiError } {
+    let probe: HeaderProbe = probe_header(buf)?
+    match probe.version {
+        .Nifti1 => NiftiView.open_nifti1_with_limits(buf, limits)?,
+        .Nifti2 => NiftiView.open_nifti2_with_limits(buf, limits)?,
+    }
+}
+
+/// Open a detached `.hdr` + `.img` NIfTI-1 or NIfTI-2 pair (`"ni1\0"` or `"ni2\0..."`)
+/// with zero heap allocations.
+pub fn NiftiView.open_pair(hdr_buf: [u8], img_buf: [u8]) -> NiftiView fails { NiftiError } {
+    NiftiView.open_pair_with_limits(hdr_buf, img_buf, NiftiLimits.default())?
+}
+
+/// Open a detached `.hdr` + `.img` pair with explicit `NiftiLimits`.
+pub fn NiftiView.open_pair_with_limits(
+    hdr_buf: [u8],
+    img_buf: [u8],
+    limits: NiftiLimits,
+) -> NiftiView fails { NiftiError } {
+    let probe: HeaderProbe = probe_header(hdr_buf)?
+    let hdr_len: u64 = match probe.version {
+        .Nifti1 => NIFTI1_HEADER_LEN,
+        .Nifti2 => NIFTI2_HEADER_LEN,
+    }
+    let meta: NiftiMeta = match probe.version {
+        .Nifti1 => parse_nifti1_meta(hdr_buf)?,
+        .Nifti2 => parse_nifti2_meta(hdr_buf)?,
+    }
+
+    let total_voxels: u64 = 1u64
+    let i: u64 = 0u64
+    while i < meta.ndim.to_u64() {
+        total_voxels = checked_mul_u64(total_voxels, meta.dims[i])?
+        if total_voxels > limits.max_voxels {
+            fail .VoxelCountLimitExceeded { count: total_voxels, max: limits.max_voxels }
+        }
+        i += 1u64
+    }
+
+    let data_bytes: u64 = checked_mul_u64(total_voxels, meta.datatype.byte_size())?
+    let img_off: u64 = if meta.kind == .HeaderPair { meta.vox_offset } else { 0u64 }
+    if img_off > img_buf.len() {
+        fail .InvalidVoxOffset { offset: img_off.to_i64(), min_offset: 0u64 }
+    }
+    let avail_data: u64 = img_buf.len() - img_off
+    if avail_data < data_bytes {
+        fail .VolumeTruncated { needed: data_bytes, available: avail_data }
+    }
+    let data_end: u64 = checked_add_u64(img_off, data_bytes)?
+
+    let extender: [u8; 4] = if hdr_buf.len() >= hdr_len + NIFTI_EXTENDER_LEN {
+        [hdr_buf[hdr_len], hdr_buf[hdr_len + 1u64], hdr_buf[hdr_len + 2u64], hdr_buf[hdr_len + 3u64]]
+    } else {
+        [0u8; 4]
+    }
+    let ext_start: u64 = hdr_len + NIFTI_EXTENDER_LEN
+    let ext_end: u64 = if extender[0u64] != 0u8 && hdr_buf.len() > ext_start { hdr_buf.len() } else { ext_start }
+
+    NiftiView {
+        hdr_raw: hdr_buf,
+        data_raw: img_buf[img_off..data_end],
+        meta,
+        extender,
+        ext_start,
+        ext_end,
+        max_extensions: limits.max_extensions,
+        voxel_count: total_voxels,
+        data_byte_len: data_bytes,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Optional `.nii.gz` Gzip Decompression Helpers (`std.compress.gzip`)
+// ---------------------------------------------------------------------------
+
+/// Decompress a `.nii.gz` buffer (or return an error if invalid gzip or exceeding `max_out`).
+pub fn decompress_nii_gz(buf: [u8], max_out: u64) -> Vec<u8> fails { NiftiError } {
+    if !is_gzip(buf) {
+        fail .InvalidGzip
+    }
+    let res: Result<Vec<u8>, std.compress.gzip.Error> = try {
+        std.compress.gzip.decompress(buf, max_out)?
+    }
+    match res {
+        .Ok(v) => v,
+        .Err(err) => match err {
+            .OutputTooLarge => fail .DecompressedLimitExceeded { max: max_out },
+            _ => fail .InvalidGzip,
+        },
+    }
+}
+
+/// Decompress a `.nii.gz` buffer into a caller-provided reusable `Vec<u8>` buffer.
+pub fn decompress_nii_gz_into(buf: [u8], max_out: u64, mut out: Vec<u8>) -> u64 fails { NiftiError } {
+    if !is_gzip(buf) {
+        fail .InvalidGzip
+    }
+    let res: Result<u64, std.compress.gzip.Error> = try {
+        std.compress.gzip.decompress_into(buf, max_out, mut out)?
+    }
+    match res {
+        .Ok(n) => n,
+        .Err(err) => match err {
+            .OutputTooLarge => fail .DecompressedLimitExceeded { max: max_out },
+            _ => fail .InvalidGzip,
+        },
+    }
+}
+
+/// Owned NIfTI buffer supporting both uncompressed `.nii` and gzip-compressed `.nii.gz`.
+pub struct OwnedNifti {
+    pub bytes: Vec<u8>,
+}
+
+/// Decode either a raw `.nii` or a gzip-compressed `.nii.gz` byte slice into an `OwnedNifti`
+/// and validate it immediately using `NiftiLimits.default()`.
+pub fn OwnedNifti.from_bytes(buf: [u8]) -> OwnedNifti fails { NiftiError } {
+    OwnedNifti.from_bytes_with_limits(buf, NiftiLimits.default())?
+}
+
+/// Decode `.nii` or `.nii.gz` into an `OwnedNifti` with explicit `NiftiLimits`.
+pub fn OwnedNifti.from_bytes_with_limits(buf: [u8], limits: NiftiLimits) -> OwnedNifti fails { NiftiError } {
+    let raw: Vec<u8> = if is_gzip(buf) {
+        decompress_nii_gz(buf, limits.max_decompressed_bytes)?
+    } else {
+        let out: Vec<u8> = Vec.with_capacity<u8>(buf.len())
+        let i: u64 = 0u64
+        while i < buf.len() {
+            out.push(buf[i])
+            i += 1u64
+        }
+        out
+    }
+    let _ = NiftiView.open_auto_with_limits(raw.view_of(), limits)?
+    OwnedNifti { bytes: raw }
+}
+
+/// Borrow a zero-alloc `NiftiView` over the owned uncompressed `.nii` bytes.
+pub fn OwnedNifti.view(owned: OwnedNifti) -> NiftiView fails { NiftiError } {
+    NiftiView.open_auto(owned.bytes.view_of())?
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Copy Metadata, Header Slices & Extension Accessors
+// ---------------------------------------------------------------------------
+
+@inline(always)
+pub fn NiftiView.version(v: NiftiView) -> NiftiVersion { v.meta.version }
+
+@inline(always)
+pub fn NiftiView.endianness(v: NiftiView) -> Endianness { v.meta.endianness }
+
+@inline(always)
+pub fn NiftiView.ndim(v: NiftiView) -> u8 { v.meta.ndim }
+
+/// Size along axis `axis` (`0`-based: `0 = x`, `1 = y`, `2 = z`, `3 = t`).
+@inline(always)
+pub fn NiftiView.dim(v: NiftiView, axis: u64) -> u64 fails { NiftiError } {
+    if axis >= v.meta.ndim.to_u64() {
+        fail .IndexOutOfBounds { index: axis, limit: v.meta.ndim.to_u64() }
+    }
+    v.meta.dims[axis]
+}
+
+@inline(always)
+pub fn NiftiView.datatype(v: NiftiView) -> NiftiType { v.meta.datatype }
+
+@inline(always)
+pub fn NiftiView.bitpix(v: NiftiView) -> i16 { v.meta.bitpix }
+
+@inline(always)
+pub fn NiftiView.voxel_offset(v: NiftiView) -> u64 { v.meta.vox_offset }
+
+@inline(always)
+pub fn NiftiView.voxel_data(v: NiftiView) -> [u8] { v.data_raw }
+
+@inline(always)
+pub fn NiftiView.scl_slope(v: NiftiView) -> f64 { v.meta.scl_slope }
+
+@inline(always)
+pub fn NiftiView.scl_inter(v: NiftiView) -> f64 { v.meta.scl_inter }
+
+/// Whether linear intensity scaling (`raw * scl_slope + scl_inter`) is active.
+@inline(always)
+pub fn NiftiView.has_scaling(v: NiftiView) -> bool {
+    is_finite_f64(v.meta.scl_slope) && v.meta.scl_slope != 0.0f64
+}
+
+/// Whether the 4-byte extender signals TLV extensions (`extender[0] != 0`).
+@inline(always)
+pub fn NiftiView.has_extensions(v: NiftiView) -> bool {
+    v.extender[0u64] != 0u8
+}
+
+/// Return a zero-allocation iterator over all TLV extensions before voxel data.
+@inline(always)
+pub fn NiftiView.extensions(v: NiftiView) -> ExtensionIter {
+    ExtensionIter.new(v.hdr_raw, v.ext_start, v.ext_end, v.meta.endianness, v.max_extensions)
+}
+
+/// Zero-copy 80-byte slice of `descrip` inside the header.
+@inline(always)
+pub fn NiftiView.descrip_bytes(v: NiftiView) -> [u8] {
+    let off: u64 = match v.meta.version {
+        .Nifti1 => NIFTI1_DESCRIP_OFFSET,
+        .Nifti2 => NIFTI2_DESCRIP_OFFSET,
+    }
+    v.hdr_raw[off..(off + 80u64)]
+}
+
+/// Zero-copy `descrip` slice trimmed at the first NUL byte.
+@inline(always)
+pub fn NiftiView.descrip_trimmed(v: NiftiView) -> [u8] {
+    trim_nul_bytes(v.descrip_bytes())
+}
+
+/// Zero-copy 24-byte slice of `aux_file` inside the header.
+@inline(always)
+pub fn NiftiView.aux_file_bytes(v: NiftiView) -> [u8] {
+    let off: u64 = match v.meta.version {
+        .Nifti1 => NIFTI1_AUX_FILE_OFFSET,
+        .Nifti2 => NIFTI2_AUX_FILE_OFFSET,
+    }
+    v.hdr_raw[off..(off + 24u64)]
+}
+
+/// Zero-copy 16-byte slice of `intent_name` inside the header.
+@inline(always)
+pub fn NiftiView.intent_name_bytes(v: NiftiView) -> [u8] {
+    let off: u64 = match v.meta.version {
+        .Nifti1 => NIFTI1_INTENT_NAME_OFFSET,
+        .Nifti2 => NIFTI2_INTENT_NAME_OFFSET,
+    }
+    v.hdr_raw[off..(off + 16u64)]
+}
+
+/// Parse the full `Nifti1Header` struct from this view's header bytes.
+pub fn NiftiView.header_nifti1(v: NiftiView) -> Nifti1Header fails { NiftiError } {
+    Nifti1Header.parse(v.hdr_raw)?
+}
+
+/// Parse the full `Nifti2Header` struct from this view's header bytes.
+pub fn NiftiView.header_nifti2(v: NiftiView) -> Nifti2Header fails { NiftiError } {
+    Nifti2Header.parse(v.hdr_raw)?
+}
+
+/// Method 2 (`qform`) 4x4 affine matrix.
+pub fn NiftiView.qform_mat4(v: NiftiView) -> Mat4 fails { NiftiError } {
+    v.meta.qform_mat4()?
+}
+
+/// Method 3 (`sform`) 4x4 affine matrix.
+@inline(always)
+pub fn NiftiView.sform_mat4(v: NiftiView) -> Mat4 {
+    v.meta.sform_mat4()
+}
+
+/// Best available 4x4 affine matrix (`sform` > `qform` > `base_affine`).
+pub fn NiftiView.best_affine(v: NiftiView) -> Mat4 fails { NiftiError } {
+    v.meta.best_affine()?
+}
+
+/// Transform voxel coordinates `(i, j, k)` to world coordinates.
+pub fn NiftiView.voxel_to_world(v: NiftiView, i: f64, j: f64, k: f64) -> Vec3 fails { NiftiError } {
+    v.meta.voxel_to_world(i, j, k)?
+}
+
+// ---------------------------------------------------------------------------
+// Fortran Column-Major Coordinate Indexing & Zero-Copy Slices
+// ---------------------------------------------------------------------------
+
+/// Compute Fortran column-major linear voxel index for an N-D coordinate slice.
+pub fn NiftiView.linear_index(v: NiftiView, coords: [u64]) -> u64 fails { NiftiError } {
+    let nd: u64 = v.meta.ndim.to_u64()
+    if coords.len() != nd {
+        fail .IncorrectDimensionality { expected: v.meta.ndim, got: coords.len().to_u8() }
+    }
+    let idx: u64 = 0u64
+    let stride: u64 = 1u64
+    let ax: u64 = 0u64
+    while ax < nd {
+        let c: u64 = coords[ax]
+        let d: u64 = v.meta.dims[ax]
+        if c >= d {
+            fail .OutOfBounds { axis: ax.to_u8(), coord: c, dim: d }
+        }
+        idx = idx + c * stride
+        stride = stride * d
+        ax += 1u64
+    }
+    idx
+}
+
+/// Fast Fortran column-major linear voxel index for 3D volumes `(x, y, z)`.
+@inline(always)
+pub fn NiftiView.linear_index_3d(v: NiftiView, x: u64, y: u64, z: u64) -> u64 fails { NiftiError } {
+    if v.meta.ndim != 3u8 {
+        fail .IncorrectDimensionality { expected: v.meta.ndim, got: 3u8 }
+    }
+    let dx: u64 = v.meta.dims[0u64]
+    let dy: u64 = v.meta.dims[1u64]
+    let dz: u64 = v.meta.dims[2u64]
+    if x >= dx { fail .OutOfBounds { axis: 0u8, coord: x, dim: dx } }
+    if y >= dy { fail .OutOfBounds { axis: 1u8, coord: y, dim: dy } }
+    if z >= dz { fail .OutOfBounds { axis: 2u8, coord: z, dim: dz } }
+    x + dx * (y + dy * z)
+}
+
+/// Fast Fortran column-major linear voxel index for 4D fMRI/DTI volumes `(x, y, z, t)`.
+@inline(always)
+pub fn NiftiView.linear_index_4d(v: NiftiView, x: u64, y: u64, z: u64, t: u64) -> u64 fails { NiftiError } {
+    if v.meta.ndim != 4u8 {
+        fail .IncorrectDimensionality { expected: v.meta.ndim, got: 4u8 }
+    }
+    let dx: u64 = v.meta.dims[0u64]
+    let dy: u64 = v.meta.dims[1u64]
+    let dz: u64 = v.meta.dims[2u64]
+    let dt: u64 = v.meta.dims[3u64]
+    if x >= dx { fail .OutOfBounds { axis: 0u8, coord: x, dim: dx } }
+    if y >= dy { fail .OutOfBounds { axis: 1u8, coord: y, dim: dy } }
+    if z >= dz { fail .OutOfBounds { axis: 2u8, coord: z, dim: dz } }
+    if t >= dt { fail .OutOfBounds { axis: 3u8, coord: t, dim: dt } }
+    x + dx * (y + dy * (z + dz * t))
+}
+
+/// Zero-copy raw byte slice for axial `(x, y)` slice `z` at timepoint `t`
+/// (pass `t = 0` for 3D volumes).
+pub fn NiftiView.axial_slice_bytes(v: NiftiView, z: u64, t: u64) -> [u8] fails { NiftiError } {
+    if v.meta.ndim < 3u8 {
+        fail .IncorrectDimensionality { expected: v.meta.ndim, got: 3u8 }
+    }
+    let dx: u64 = v.meta.dims[0u64]
+    let dy: u64 = v.meta.dims[1u64]
+    let dz: u64 = v.meta.dims[2u64]
+    let dt: u64 = if v.meta.ndim >= 4u8 { v.meta.dims[3u64] } else { 1u64 }
+    if z >= dz {
+        fail .OutOfBounds { axis: 2u8, coord: z, dim: dz }
+    }
+    if t >= dt {
+        fail .OutOfBounds { axis: 3u8, coord: t, dim: dt }
+    }
+    let elem_sz: u64 = v.meta.datatype.byte_size()
+    let slice_voxels: u64 = dx * dy
+    let slice_bytes: u64 = slice_voxels * elem_sz
+    let start: u64 = (z + dz * t) * slice_bytes
+    v.data_raw[start..(start + slice_bytes)]
+}
+
+/// Zero-copy raw byte slice for an entire 3D volume at timepoint `t` of a 4D fMRI/DTI dataset.
+pub fn NiftiView.timepoint_bytes(v: NiftiView, t: u64) -> [u8] fails { NiftiError } {
+    if v.meta.ndim < 4u8 {
+        fail .IncorrectDimensionality { expected: v.meta.ndim, got: 4u8 }
+    }
+    let dt: u64 = v.meta.dims[3u64]
+    if t >= dt {
+        fail .OutOfBounds { axis: 3u8, coord: t, dim: dt }
+    }
+    let vol_voxels: u64 = v.meta.dims[0u64] * v.meta.dims[1u64] * v.meta.dims[2u64]
+    let vol_bytes: u64 = vol_voxels * v.meta.datatype.byte_size()
+    let start: u64 = t * vol_bytes
+    v.data_raw[start..(start + vol_bytes)]
+}
+
+// ---------------------------------------------------------------------------
+// Scalar, RGB & Complex Voxel Decoders (Raw & `scl_slope`/`scl_inter` Scaled)
+// ---------------------------------------------------------------------------
+
+/// Internal unchecked raw scalar read as `f64` at linear voxel index `idx`.
+@inline(always)
+priv fn read_raw_f64_unchecked(v: NiftiView, idx: u64) -> f64 fails { NiftiError } {
+    let e: Endianness = v.meta.endianness
+    match v.meta.datatype {
+        .Uint8 => v.data_raw[idx].to_f64(),
+        .Int8 => load_i8(v.data_raw, idx).to_f64(),
+        .Uint16 => load_u16(v.data_raw, idx * 2u64, e).to_f64(),
+        .Int16 => load_i16(v.data_raw, idx * 2u64, e).to_f64(),
+        .Uint32 => load_u32(v.data_raw, idx * 4u64, e).to_f64(),
+        .Int32 => load_i32(v.data_raw, idx * 4u64, e).to_f64(),
+        .Uint64 => load_u64(v.data_raw, idx * 8u64, e).to_f64(),
+        .Int64 => load_i64(v.data_raw, idx * 8u64, e).to_f64(),
+        .Float32 => load_f32(v.data_raw, idx * 4u64, e).to_f64(),
+        .Float64 => load_f64(v.data_raw, idx * 8u64, e),
+        _ => fail .UnsupportedDataType { code: v.meta.datatype.to_code() },
+    }
+}
+
+/// Internal unchecked raw scalar read as `f32` at linear voxel index `idx`.
+@inline(always)
+priv fn read_raw_f32_unchecked(v: NiftiView, idx: u64) -> f32 fails { NiftiError } {
+    let e: Endianness = v.meta.endianness
+    match v.meta.datatype {
+        .Uint8 => v.data_raw[idx].to_f32(),
+        .Int8 => load_i8(v.data_raw, idx).to_f32(),
+        .Uint16 => load_u16(v.data_raw, idx * 2u64, e).to_f32(),
+        .Int16 => load_i16(v.data_raw, idx * 2u64, e).to_f32(),
+        .Uint32 => load_u32(v.data_raw, idx * 4u64, e).to_f32(),
+        .Int32 => load_i32(v.data_raw, idx * 4u64, e).to_f32(),
+        .Uint64 => load_u64(v.data_raw, idx * 8u64, e).to_f32(),
+        .Int64 => load_i64(v.data_raw, idx * 8u64, e).to_f32(),
+        .Float32 => load_f32(v.data_raw, idx * 4u64, e),
+        .Float64 => load_f64(v.data_raw, idx * 8u64, e).to_f32(),
+        _ => fail .UnsupportedDataType { code: v.meta.datatype.to_code() },
+    }
+}
+
+/// Apply NIfTI `scl_slope`/`scl_inter` linear scaling in `f64` (identity if `scl_slope == 0`).
+@inline(always)
+pub fn scale_f64(raw: f64, slope: f64, inter: f64) -> f64 {
+    if !is_finite_f64(slope) || slope == 0.0f64 {
+        return raw
+    }
+    raw * slope + inter
+}
+
+/// Apply NIfTI `scl_slope`/`scl_inter` linear scaling in `f32` (identity if `scl_slope == 0`).
+@inline(always)
+pub fn scale_f32(raw: f32, slope: f32, inter: f32) -> f32 {
+    if !is_finite_f32(slope) || slope == 0.0f32 {
+        return raw
+    }
+    raw * slope + inter
+}
+
+/// Read raw unscaled voxel at linear index `idx` as `f64`.
+pub fn NiftiView.get_raw_f64_at(v: NiftiView, idx: u64) -> f64 fails { NiftiError } {
+    if idx >= v.voxel_count {
+        fail .IndexOutOfBounds { index: idx, limit: v.voxel_count }
+    }
+    read_raw_f64_unchecked(v, idx)?
+}
+
+/// Read raw unscaled voxel at linear index `idx` as `f32`.
+pub fn NiftiView.get_raw_f32_at(v: NiftiView, idx: u64) -> f32 fails { NiftiError } {
+    if idx >= v.voxel_count {
+        fail .IndexOutOfBounds { index: idx, limit: v.voxel_count }
+    }
+    read_raw_f32_unchecked(v, idx)?
+}
+
+/// Read raw unscaled `Int16` voxel at linear index `idx`.
+pub fn NiftiView.get_raw_i16_at(v: NiftiView, idx: u64) -> i16 fails { NiftiError } {
+    if idx >= v.voxel_count {
+        fail .IndexOutOfBounds { index: idx, limit: v.voxel_count }
+    }
+    if v.meta.datatype != .Int16 {
+        fail .UnsupportedDataType { code: v.meta.datatype.to_code() }
+    }
+    load_i16(v.data_raw, idx * 2u64, v.meta.endianness)
+}
+
+/// Read scaled (`scl_slope`/`scl_inter`) voxel at linear index `idx` as `f64`.
+pub fn NiftiView.get_f64_at(v: NiftiView, idx: u64) -> f64 fails { NiftiError } {
+    if idx >= v.voxel_count {
+        fail .IndexOutOfBounds { index: idx, limit: v.voxel_count }
+    }
+    let raw: f64 = read_raw_f64_unchecked(v, idx)?
+    scale_f64(raw, v.meta.scl_slope, v.meta.scl_inter)
+}
+
+/// Read scaled (`scl_slope`/`scl_inter`) voxel at linear index `idx` as `f32`.
+pub fn NiftiView.get_f32_at(v: NiftiView, idx: u64) -> f32 fails { NiftiError } {
+    if idx >= v.voxel_count {
+        fail .IndexOutOfBounds { index: idx, limit: v.voxel_count }
+    }
+    let raw: f32 = read_raw_f32_unchecked(v, idx)?
+    scale_f32(raw, v.meta.scl_slope_f32, v.meta.scl_inter_f32)
+}
+
+/// Read scaled voxel at linear index `idx` as `i16` (clamped on overflow, matching Blood float->int).
+pub fn NiftiView.get_i16_at(v: NiftiView, idx: u64) -> i16 fails { NiftiError } {
+    if idx >= v.voxel_count {
+        fail .IndexOutOfBounds { index: idx, limit: v.voxel_count }
+    }
+    if !v.has_scaling() && v.meta.datatype == .Int16 {
+        return load_i16(v.data_raw, idx * 2u64, v.meta.endianness)
+    }
+    let scaled: f64 = scale_f64(read_raw_f64_unchecked(v, idx)?, v.meta.scl_slope, v.meta.scl_inter)
+    scaled.to_i16()
+}
+
+/// Read scaled voxel at N-D coordinates `coords` as `f64`.
+pub fn NiftiView.get_f64(v: NiftiView, coords: [u64]) -> f64 fails { NiftiError } {
+    let idx: u64 = v.linear_index(coords)?
+    v.get_f64_at(idx)?
+}
+
+/// Read scaled voxel at N-D coordinates `coords` as `f32`.
+pub fn NiftiView.get_f32(v: NiftiView, coords: [u64]) -> f32 fails { NiftiError } {
+    let idx: u64 = v.linear_index(coords)?
+    v.get_f32_at(idx)?
+}
+
+/// Read scaled voxel at N-D coordinates `coords` as `i16`.
+pub fn NiftiView.get_i16(v: NiftiView, coords: [u64]) -> i16 fails { NiftiError } {
+    let idx: u64 = v.linear_index(coords)?
+    v.get_i16_at(idx)?
+}
+
+/// Read scaled voxel at 3D coordinates `(x, y, z)` as `f64`.
+pub fn NiftiView.get_f64_3d(v: NiftiView, x: u64, y: u64, z: u64) -> f64 fails { NiftiError } {
+    let idx: u64 = v.linear_index_3d(x, y, z)?
+    v.get_f64_at(idx)?
+}
+
+/// Read scaled voxel at 3D coordinates `(x, y, z)` as `f32`.
+pub fn NiftiView.get_f32_3d(v: NiftiView, x: u64, y: u64, z: u64) -> f32 fails { NiftiError } {
+    let idx: u64 = v.linear_index_3d(x, y, z)?
+    v.get_f32_at(idx)?
+}
+
+/// Read scaled voxel at 3D coordinates `(x, y, z)` as `i16`.
+pub fn NiftiView.get_i16_3d(v: NiftiView, x: u64, y: u64, z: u64) -> i16 fails { NiftiError } {
+    let idx: u64 = v.linear_index_3d(x, y, z)?
+    v.get_i16_at(idx)?
+}
+
+/// Read scaled voxel at 4D fMRI/DTI coordinates `(x, y, z, t)` as `f64`.
+pub fn NiftiView.get_f64_4d(v: NiftiView, x: u64, y: u64, z: u64, t: u64) -> f64 fails { NiftiError } {
+    let idx: u64 = v.linear_index_4d(x, y, z, t)?
+    v.get_f64_at(idx)?
+}
+
+/// Read scaled voxel at 4D fMRI/DTI coordinates `(x, y, z, t)` as `f32`.
+pub fn NiftiView.get_f32_4d(v: NiftiView, x: u64, y: u64, z: u64, t: u64) -> f32 fails { NiftiError } {
+    let idx: u64 = v.linear_index_4d(x, y, z, t)?
+    v.get_f32_at(idx)?
+}
+
+/// Read scaled voxel at 4D fMRI/DTI coordinates `(x, y, z, t)` as `i16`.
+pub fn NiftiView.get_i16_4d(v: NiftiView, x: u64, y: u64, z: u64, t: u64) -> i16 fails { NiftiError } {
+    let idx: u64 = v.linear_index_4d(x, y, z, t)?
+    v.get_i16_at(idx)?
+}
+
+/// Read unscaled `Rgb24` voxel at linear index `idx` (never scaled per NIfTI spec).
+pub fn NiftiView.get_rgb24_at(v: NiftiView, idx: u64) -> Rgb24 fails { NiftiError } {
+    if v.meta.datatype != .Rgb24 {
+        fail .UnsupportedDataType { code: v.meta.datatype.to_code() }
+    }
+    if idx >= v.voxel_count {
+        fail .IndexOutOfBounds { index: idx, limit: v.voxel_count }
+    }
+    let off: u64 = idx * 3u64
+    Rgb24 {
+        r: v.data_raw[off],
+        g: v.data_raw[off + 1u64],
+        b: v.data_raw[off + 2u64],
+    }
+}
+
+/// Read unscaled `Rgba32` voxel at linear index `idx` (never scaled per NIfTI spec).
+pub fn NiftiView.get_rgba32_at(v: NiftiView, idx: u64) -> Rgba32 fails { NiftiError } {
+    if v.meta.datatype != .Rgba32 {
+        fail .UnsupportedDataType { code: v.meta.datatype.to_code() }
+    }
+    if idx >= v.voxel_count {
+        fail .IndexOutOfBounds { index: idx, limit: v.voxel_count }
+    }
+    let off: u64 = idx * 4u64
+    Rgba32 {
+        r: v.data_raw[off],
+        g: v.data_raw[off + 1u64],
+        b: v.data_raw[off + 2u64],
+        a: v.data_raw[off + 3u64],
+    }
+}
+
+/// Read `Complex64` voxel at linear index `idx` (scales both `re` and `im` per NIfTI spec).
+pub fn NiftiView.get_complex64_at(v: NiftiView, idx: u64) -> Complex64 fails { NiftiError } {
+    if v.meta.datatype != .Complex64 {
+        fail .UnsupportedDataType { code: v.meta.datatype.to_code() }
+    }
+    if idx >= v.voxel_count {
+        fail .IndexOutOfBounds { index: idx, limit: v.voxel_count }
+    }
+    let off: u64 = idx * 8u64
+    let re: f32 = load_f32(v.data_raw, off, v.meta.endianness)
+    let im: f32 = load_f32(v.data_raw, off + 4u64, v.meta.endianness)
+    Complex64 {
+        re: scale_f32(re, v.meta.scl_slope_f32, v.meta.scl_inter_f32),
+        im: scale_f32(im, v.meta.scl_slope_f32, v.meta.scl_inter_f32),
+    }
+}
+
+/// Read `Complex128` voxel at linear index `idx` (scales both `re` and `im` per NIfTI spec).
+pub fn NiftiView.get_complex128_at(v: NiftiView, idx: u64) -> Complex128 fails { NiftiError } {
+    if v.meta.datatype != .Complex128 {
+        fail .UnsupportedDataType { code: v.meta.datatype.to_code() }
+    }
+    if idx >= v.voxel_count {
+        fail .IndexOutOfBounds { index: idx, limit: v.voxel_count }
+    }
+    let off: u64 = idx * 16u64
+    let re: f64 = load_f64(v.data_raw, off, v.meta.endianness)
+    let im: f64 = load_f64(v.data_raw, off + 8u64, v.meta.endianness)
+    Complex128 {
+        re: scale_f64(re, v.meta.scl_slope, v.meta.scl_inter),
+        im: scale_f64(im, v.meta.scl_slope, v.meta.scl_inter),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Batch Decoders & Owned Full-Volume Readers
+// ---------------------------------------------------------------------------
+
+/// Decode all scaled scalar voxels into a caller-provided `f32` slice (0 heap allocations).
+pub fn NiftiView.decode_f32_into(v: NiftiView, mut out: [f32]) -> u64 fails { NiftiError } {
+    if !v.meta.datatype.is_scalar() {
+        fail .UnsupportedDataType { code: v.meta.datatype.to_code() }
+    }
+    if out.len() < v.voxel_count {
+        fail .BufferTooSmall { needed: v.voxel_count, provided: out.len() }
+    }
+    let n: u64 = v.voxel_count
+    let slope: f32 = v.meta.scl_slope_f32
+    let inter: f32 = v.meta.scl_inter_f32
+    let apply_scale: bool = is_finite_f32(slope) && slope != 0.0f32
+    let i: u64 = 0u64
+    while i < n {
+        let raw: f32 = read_raw_f32_unchecked(v, i)?
+        out[i] = if apply_scale { raw * slope + inter } else { raw }
+        i += 1u64
+    }
+    n
+}
+
+/// Decode all scaled scalar voxels into a caller-provided `f64` slice (0 heap allocations).
+pub fn NiftiView.decode_f64_into(v: NiftiView, mut out: [f64]) -> u64 fails { NiftiError } {
+    if !v.meta.datatype.is_scalar() {
+        fail .UnsupportedDataType { code: v.meta.datatype.to_code() }
+    }
+    if out.len() < v.voxel_count {
+        fail .BufferTooSmall { needed: v.voxel_count, provided: out.len() }
+    }
+    let n: u64 = v.voxel_count
+    let slope: f64 = v.meta.scl_slope
+    let inter: f64 = v.meta.scl_inter
+    let apply_scale: bool = is_finite_f64(slope) && slope != 0.0f64
+    let i: u64 = 0u64
+    while i < n {
+        let raw: f64 = read_raw_f64_unchecked(v, i)?
+        out[i] = if apply_scale { raw * slope + inter } else { raw }
+        i += 1u64
+    }
+    n
+}
+
+/// Allocate and read the entire scaled volume as `Vec<f32>`.
+pub fn NiftiView.read_all_f32(v: NiftiView) -> Vec<f32> fails { NiftiError } {
+    if !v.meta.datatype.is_scalar() {
+        fail .UnsupportedDataType { code: v.meta.datatype.to_code() }
+    }
+    let n: u64 = v.voxel_count
+    let out: Vec<f32> = Vec.with_capacity<f32>(n)
+    let slope: f32 = v.meta.scl_slope_f32
+    let inter: f32 = v.meta.scl_inter_f32
+    let apply_scale: bool = is_finite_f32(slope) && slope != 0.0f32
+    let i: u64 = 0u64
+    while i < n {
+        let raw: f32 = read_raw_f32_unchecked(v, i)?
+        out.push(if apply_scale { raw * slope + inter } else { raw })
+        i += 1u64
+    }
+    out
+}
+
+/// Allocate and read the entire scaled volume as `Vec<f64>`.
+pub fn NiftiView.read_all_f64(v: NiftiView) -> Vec<f64> fails { NiftiError } {
+    if !v.meta.datatype.is_scalar() {
+        fail .UnsupportedDataType { code: v.meta.datatype.to_code() }
+    }
+    let n: u64 = v.voxel_count
+    let out: Vec<f64> = Vec.with_capacity<f64>(n)
+    let slope: f64 = v.meta.scl_slope
+    let inter: f64 = v.meta.scl_inter
+    let apply_scale: bool = is_finite_f64(slope) && slope != 0.0f64
+    let i: u64 = 0u64
+    while i < n {
+        let raw: f64 = read_raw_f64_unchecked(v, i)?
+        out.push(if apply_scale { raw * slope + inter } else { raw })
+        i += 1u64
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Volumetric Statistics (`@budget(max_heap_allocs: 0)` Proven)
+// ---------------------------------------------------------------------------
+
+/// Compute `min`, `max`, `sum`, `mean`, `finite_count`, and `nonzero_count` over all
+/// scaled scalar voxels in `v` with **0 heap allocations**.
+pub fn NiftiView.compute_stats(v: NiftiView) -> VolumeStats fails { NiftiError } {
+    if !v.meta.datatype.is_scalar() {
+        fail .UnsupportedDataType { code: v.meta.datatype.to_code() }
+    }
+    let n: u64 = v.voxel_count
+    let slope: f64 = v.meta.scl_slope
+    let inter: f64 = v.meta.scl_inter
+    let apply_scale: bool = is_finite_f64(slope) && slope != 0.0f64
+    let raw_bytes: [u8] = v.data_raw
+    let dt: NiftiType = v.meta.datatype
+    let e: Endianness = v.meta.endianness
+
+    let finite_count: u64 = 0u64
+    let nonzero_count: u64 = 0u64
+    let min_val: f64 = 0.0f64
+    let max_val: f64 = 0.0f64
+    let sum_val: f64 = 0.0f64
+
+    let i: u64 = 0u64
+    while i < n {
+        let raw: f64 = match dt {
+            .Uint8 => raw_bytes[i].to_f64(),
+            .Int8 => load_i8(raw_bytes, i).to_f64(),
+            .Uint16 => load_u16(raw_bytes, i * 2u64, e).to_f64(),
+            .Int16 => load_i16(raw_bytes, i * 2u64, e).to_f64(),
+            .Uint32 => load_u32(raw_bytes, i * 4u64, e).to_f64(),
+            .Int32 => load_i32(raw_bytes, i * 4u64, e).to_f64(),
+            .Uint64 => load_u64(raw_bytes, i * 8u64, e).to_f64(),
+            .Int64 => load_i64(raw_bytes, i * 8u64, e).to_f64(),
+            .Float32 => load_f32(raw_bytes, i * 4u64, e).to_f64(),
+            .Float64 => load_f64(raw_bytes, i * 8u64, e),
+            _ => 0.0f64,
+        }
+        let val: f64 = if apply_scale { raw * slope + inter } else { raw }
+        if is_finite_f64(val) {
+            if finite_count == 0u64 {
+                min_val = val
+                max_val = val
+            } else {
+                if val < min_val { min_val = val }
+                if val > max_val { max_val = val }
+            }
+            sum_val = sum_val + val
+            finite_count += 1u64
+            if val != 0.0f64 {
+                nonzero_count += 1u64
+            }
+        }
+        i += 1u64
+    }
+
+    let mean_val: f64 = if finite_count > 0u64 { sum_val / finite_count.to_f64() } else { 0.0f64 }
+    VolumeStats {
+        count: n,
+        nonzero_count,
+        finite_count,
+        min: min_val,
+        max: max_val,
+        sum: sum_val,
+        mean: mean_val,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Streaming Scaled Voxel Iterators (`@derive(Copy)`)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation `@derive(Copy)` streaming iterator yielding scaled `f32` voxels
+/// in canonical Fortran linear order (`0..voxel_count`).
+@derive(Copy)
+pub struct ScaledF32Iter {
+    priv data: [u8],
+    priv datatype: NiftiType,
+    priv endianness: Endianness,
+    priv slope: f32,
+    priv inter: f32,
+    priv apply_scale: bool,
+    priv pos: u64,
+    priv total: u64,
+}
+
+/// Create a zero-alloc streaming iterator over all scaled `f32` voxels of `v`.
+pub fn NiftiView.iter_scaled_f32(v: NiftiView) -> ScaledF32Iter fails { NiftiError } {
+    if !v.meta.datatype.is_scalar() {
+        fail .UnsupportedDataType { code: v.meta.datatype.to_code() }
+    }
+    let slope: f32 = v.meta.scl_slope_f32
+    ScaledF32Iter {
+        data: v.data_raw,
+        datatype: v.meta.datatype,
+        endianness: v.meta.endianness,
+        slope,
+        inter: v.meta.scl_inter_f32,
+        apply_scale: is_finite_f32(slope) && slope != 0.0f32,
+        pos: 0u64,
+        total: v.voxel_count,
+    }
+}
+
+/// Yield the next scaled `f32` voxel, or `.None` at end of volume.
+@inline(always)
+pub fn ScaledF32Iter.next(mut it: ScaledF32Iter) -> Option<f32> {
+    if it.pos >= it.total {
+        return .None
+    }
+    let i: u64 = it.pos
+    it.pos = i + 1u64
+    let e: Endianness = it.endianness
+    let raw: f32 = match it.datatype {
+        .Uint8 => it.data[i].to_f32(),
+        .Int8 => load_i8(it.data, i).to_f32(),
+        .Uint16 => load_u16(it.data, i * 2u64, e).to_f32(),
+        .Int16 => load_i16(it.data, i * 2u64, e).to_f32(),
+        .Uint32 => load_u32(it.data, i * 4u64, e).to_f32(),
+        .Int32 => load_i32(it.data, i * 4u64, e).to_f32(),
+        .Uint64 => load_u64(it.data, i * 8u64, e).to_f32(),
+        .Int64 => load_i64(it.data, i * 8u64, e).to_f32(),
+        .Float32 => load_f32(it.data, i * 4u64, e),
+        .Float64 => load_f64(it.data, i * 8u64, e).to_f32(),
+        _ => 0.0f32,
+    }
+    .Some(if it.apply_scale { raw * it.slope + it.inter } else { raw })
+}
+
+/// Zero-allocation `@derive(Copy)` streaming iterator yielding scaled `f64` voxels
+/// in canonical Fortran linear order (`0..voxel_count`).
+@derive(Copy)
+pub struct ScaledF64Iter {
+    priv data: [u8],
+    priv datatype: NiftiType,
+    priv endianness: Endianness,
+    priv slope: f64,
+    priv inter: f64,
+    priv apply_scale: bool,
+    priv pos: u64,
+    priv total: u64,
+}
+
+/// Create a zero-alloc streaming iterator over all scaled `f64` voxels of `v`.
+pub fn NiftiView.iter_scaled_f64(v: NiftiView) -> ScaledF64Iter fails { NiftiError } {
+    if !v.meta.datatype.is_scalar() {
+        fail .UnsupportedDataType { code: v.meta.datatype.to_code() }
+    }
+    let slope: f64 = v.meta.scl_slope
+    ScaledF64Iter {
+        data: v.data_raw,
+        datatype: v.meta.datatype,
+        endianness: v.meta.endianness,
+        slope,
+        inter: v.meta.scl_inter,
+        apply_scale: is_finite_f64(slope) && slope != 0.0f64,
+        pos: 0u64,
+        total: v.voxel_count,
+    }
+}
+
+/// Yield the next scaled `f64` voxel, or `.None` at end of volume.
+@inline(always)
+pub fn ScaledF64Iter.next(mut it: ScaledF64Iter) -> Option<f64> {
+    if it.pos >= it.total {
+        return .None
+    }
+    let i: u64 = it.pos
+    it.pos = i + 1u64
+    let e: Endianness = it.endianness
+    let raw: f64 = match it.datatype {
+        .Uint8 => it.data[i].to_f64(),
+        .Int8 => load_i8(it.data, i).to_f64(),
+        .Uint16 => load_u16(it.data, i * 2u64, e).to_f64(),
+        .Int16 => load_i16(it.data, i * 2u64, e).to_f64(),
+        .Uint32 => load_u32(it.data, i * 4u64, e).to_f64(),
+        .Int32 => load_i32(it.data, i * 4u64, e).to_f64(),
+        .Uint64 => load_u64(it.data, i * 8u64, e).to_f64(),
+        .Int64 => load_i64(it.data, i * 8u64, e).to_f64(),
+        .Float32 => load_f32(it.data, i * 4u64, e).to_f64(),
+        .Float64 => load_f64(it.data, i * 8u64, e),
+        _ => 0.0f64,
+    }
+    .Some(if it.apply_scale { raw * it.slope + it.inter } else { raw })
+}

@@ -1,0 +1,21 @@
+/// Pure Blood zero-allocation binary codec for the NIH NIfTI-1 (`348`B header,
+/// `"n+1\0"` / `"ni1\0"`) and NIfTI-2 (`540`B header, `"n+2\0\r\n\x1a\n"` /
+/// `"ni2\0\r\n\x1a\n"`) scientific neuroimaging standards (MRI / fMRI / DTI):
+/// automatic Little-Endian / Big-Endian detection via `sizeof_hdr`, optional
+/// `.nii.gz` gzip decompression and compression via `std.compress.gzip`, zero-copy
+/// TLV extensions (`esize`/`ecode`), all 16 official `NiftiType` data types
+/// (`u8`, `i16`, `i32`, `f32`, `f64`, `i8`, `u16`, `u32`, `i64`, `u64`, `rgb24`,
+/// `rgba32`, `complex64`, `complex128`, `float128`, `complex256`), spatial affine
+/// transforms (`qform` quaternion Method 2 + `sform` 4x4 Method 3 + Method 1
+/// fallback + `voxel_to_world`), `@budget(max_heap_allocs: 0)` zero-copy volume
+/// views (`NiftiView`) with `scl_slope`/`scl_inter` scaling and volumetric
+/// statistics (`VolumeStats`), and canonical NIfTI-1 & NIfTI-2 writers
+/// (`Nifti1Writer`, `Nifti2Writer`) with bit-exact round-trip.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "nifti_neuro"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

@@ -1,0 +1,1276 @@
+/// NIH NIfTI-1 (`348`-byte) and NIfTI-2 (`540`-byte) binary header parsers,
+/// automatic Little-Endian / Big-Endian detection via `sizeof_hdr`, unified
+/// `NiftiMeta` view metadata, and zero-allocation TLV extension iteration
+/// (`ExtensionView`, `ExtensionIter`).
+namespace nifti_neuro
+
+// ---------------------------------------------------------------------------
+// Float Finiteness Helpers (Zero-Alloc, Trap-Free)
+// ---------------------------------------------------------------------------
+
+/// Return `true` iff `x` is finite (not NaN and not +/-Inf).
+@inline(always)
+pub fn is_finite_f32(x: f32) -> bool {
+    (x.to_bits() & 0x7f80_0000u32) != 0x7f80_0000u32
+}
+
+/// Return `true` iff `x` is finite (not NaN and not +/-Inf).
+@inline(always)
+pub fn is_finite_f64(x: f64) -> bool {
+    (x.to_bits() & 0x7ff0_0000_0000_0000u64) != 0x7ff0_0000_0000_0000u64
+}
+
+// ---------------------------------------------------------------------------
+// Auto-Detection via `sizeof_hdr` (LE / BE, NIfTI-1 / NIfTI-2)
+// ---------------------------------------------------------------------------
+
+/// Result of inspecting the 4-byte `sizeof_hdr` preamble.
+@derive(Copy, Eq, Show)
+pub struct HeaderProbe {
+    pub version: NiftiVersion,
+    pub endianness: Endianness,
+}
+
+/// Auto-detect NIfTI version (`Nifti1` = 348B, `Nifti2` = 540B) and byte order
+/// (`Little` vs `Big`) solely from the 4-byte `sizeof_hdr` field at offset 0.
+pub fn probe_header(buf: [u8]) -> HeaderProbe fails { NiftiError } {
+    check_avail(buf, 0u64, 4u64)?
+    let raw_le: u32 = std.bytes.load_u32_le(buf, 0u64)
+    if raw_le == 348u32 {
+        return HeaderProbe { version: .Nifti1, endianness: .Little }
+    }
+    if raw_le == NIFTI1_SIZEOF_HDR_SWAPPED {
+        return HeaderProbe { version: .Nifti1, endianness: .Big }
+    }
+    if raw_le == 540u32 {
+        return HeaderProbe { version: .Nifti2, endianness: .Little }
+    }
+    if raw_le == NIFTI2_SIZEOF_HDR_SWAPPED {
+        return HeaderProbe { version: .Nifti2, endianness: .Big }
+    }
+    fail .InvalidHeaderSize { raw_le }
+}
+
+// ---------------------------------------------------------------------------
+// Magic Signature Validation
+// ---------------------------------------------------------------------------
+
+/// Validate NIfTI-1 4-byte magic (`"n+1\0"` single file or `"ni1\0"` pair).
+@inline(always)
+pub fn classify_nifti1_magic(m: [u8; 4]) -> NiftiKind fails { NiftiError } {
+    if m[0u64] == 0x6eu8 && m[1u64] == 0x2bu8 && m[2u64] == 0x31u8 && m[3u64] == 0x00u8 {
+        return .SingleFile
+    }
+    if m[0u64] == 0x6eu8 && m[1u64] == 0x69u8 && m[2u64] == 0x31u8 && m[3u64] == 0x00u8 {
+        return .HeaderPair
+    }
+    fail .InvalidMagic
+}
+
+/// Validate NIfTI-2 8-byte magic (`"n+2\0\r\n\x1a\n"` single file or `"ni2\0\r\n\x1a\n"` pair).
+@inline(always)
+pub fn classify_nifti2_magic(m: [u8; 8]) -> NiftiKind fails { NiftiError } {
+    if m[0u64] != 0x6eu8
+        || m[2u64] != 0x32u8
+        || m[3u64] != 0x00u8
+        || m[4u64] != 0x0du8
+        || m[5u64] != 0x0au8
+        || m[6u64] != 0x1au8
+        || m[7u64] != 0x0au8
+    {
+        fail .InvalidMagic
+    }
+    if m[1u64] == 0x2bu8 {
+        return .SingleFile
+    }
+    if m[1u64] == 0x69u8 {
+        return .HeaderPair
+    }
+    fail .InvalidMagic
+}
+
+// ---------------------------------------------------------------------------
+// NIfTI-1 Header (`348` bytes, all official `nifti1.h` fields)
+// ---------------------------------------------------------------------------
+
+/// Complete NIH NIfTI-1 348-byte binary header with automatic LE/BE decoding.
+@derive(Copy, Eq, Show)
+pub struct Nifti1Header {
+    pub sizeof_hdr: i32,
+    pub data_type: [u8; 10],
+    pub db_name: [u8; 18],
+    pub extents: i32,
+    pub session_error: i16,
+    pub regular: u8,
+    pub dim_info: u8,
+    pub dim: [i16; 8],
+    pub intent_p1: f32,
+    pub intent_p2: f32,
+    pub intent_p3: f32,
+    pub intent_code: i16,
+    pub datatype: i16,
+    pub bitpix: i16,
+    pub slice_start: i16,
+    pub pixdim: [f32; 8],
+    pub vox_offset: f32,
+    pub scl_slope: f32,
+    pub scl_inter: f32,
+    pub slice_end: i16,
+    pub slice_code: u8,
+    pub xyzt_units: u8,
+    pub cal_max: f32,
+    pub cal_min: f32,
+    pub slice_duration: f32,
+    pub toffset: f32,
+    pub glmax: i32,
+    pub glmin: i32,
+    pub descrip: [u8; 80],
+    pub aux_file: [u8; 24],
+    pub qform_code: i16,
+    pub sform_code: i16,
+    pub quatern_b: f32,
+    pub quatern_c: f32,
+    pub quatern_d: f32,
+    pub qoffset_x: f32,
+    pub qoffset_y: f32,
+    pub qoffset_z: f32,
+    pub srow_x: [f32; 4],
+    pub srow_y: [f32; 4],
+    pub srow_z: [f32; 4],
+    pub intent_name: [u8; 16],
+    pub magic: [u8; 4],
+    pub endianness: Endianness,
+}
+
+/// Construct a default single-file Little-Endian NIfTI-1 header (`"n+1\0"`,
+/// `vox_offset = 352.0`, identity `sform`, `datatype = Float32`).
+pub fn Nifti1Header.default() -> Nifti1Header {
+    Nifti1Header {
+        sizeof_hdr: NIFTI1_SIZEOF_HDR,
+        data_type: [0u8; 10],
+        db_name: [0u8; 18],
+        extents: 0i32,
+        session_error: 0i16,
+        regular: 0x72u8,
+        dim_info: 0u8,
+        dim: [3i16, 1i16, 1i16, 1i16, 1i16, 1i16, 1i16, 1i16],
+        intent_p1: 0.0f32,
+        intent_p2: 0.0f32,
+        intent_p3: 0.0f32,
+        intent_code: 0i16,
+        datatype: 16i16,
+        bitpix: 32i16,
+        slice_start: 0i16,
+        pixdim: [1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32],
+        vox_offset: 352.0f32,
+        scl_slope: 0.0f32,
+        scl_inter: 0.0f32,
+        slice_end: 0i16,
+        slice_code: 0u8,
+        xyzt_units: 0u8,
+        cal_max: 0.0f32,
+        cal_min: 0.0f32,
+        slice_duration: 0.0f32,
+        toffset: 0.0f32,
+        glmax: 0i32,
+        glmin: 0i32,
+        descrip: [0u8; 80],
+        aux_file: [0u8; 24],
+        qform_code: 0i16,
+        sform_code: 1i16,
+        quatern_b: 0.0f32,
+        quatern_c: 0.0f32,
+        quatern_d: 0.0f32,
+        qoffset_x: 0.0f32,
+        qoffset_y: 0.0f32,
+        qoffset_z: 0.0f32,
+        srow_x: [1.0f32, 0.0f32, 0.0f32, 0.0f32],
+        srow_y: [0.0f32, 1.0f32, 0.0f32, 0.0f32],
+        srow_z: [0.0f32, 0.0f32, 1.0f32, 0.0f32],
+        intent_name: [0u8; 16],
+        magic: [0x6eu8, 0x2bu8, 0x31u8, 0x00u8],
+        endianness: .Little,
+    }
+}
+
+/// Parse a 348-byte NIfTI-1 header from `buf` with automatic LE/BE detection via `sizeof_hdr`.
+pub fn Nifti1Header.parse(buf: [u8]) -> Nifti1Header fails { NiftiError } {
+    check_avail(buf, 0u64, NIFTI1_HEADER_LEN)?
+    let probe: HeaderProbe = probe_header(buf)?
+    if probe.version != .Nifti1 {
+        fail .VersionMismatch { expected: .Nifti1, actual: probe.version }
+    }
+    let e: Endianness = probe.endianness
+
+    let magic: [u8; 4] = [buf[344u64], buf[345u64], buf[346u64], buf[347u64]]
+    let _ = classify_nifti1_magic(magic)?
+
+    let data_type: [u8; 10] = [0u8; 10]
+    let i: u64 = 0u64
+    while i < 10u64 {
+        data_type[i] = buf[4u64 + i]
+        i += 1u64
+    }
+    let db_name: [u8; 18] = [0u8; 18]
+    i = 0u64
+    while i < 18u64 {
+        db_name[i] = buf[14u64 + i]
+        i += 1u64
+    }
+
+    let dim: [i16; 8] = [0i16; 8]
+    i = 0u64
+    while i < 8u64 {
+        dim[i] = load_i16(buf, 40u64 + i * 2u64, e)
+        i += 1u64
+    }
+    let ndim_i16: i16 = dim[0u64]
+    if ndim_i16 < 1i16 || ndim_i16 > 7i16 {
+        fail .InvalidDimensions { index: 0u8, value: ndim_i16.to_i64() }
+    }
+    let ndim: u64 = ndim_i16.to_u64()
+    i = 1u64
+    while i <= ndim {
+        if dim[i] <= 0i16 {
+            fail .InvalidDimensions { index: i.to_u8(), value: dim[i].to_i64() }
+        }
+        i += 1u64
+    }
+
+    let datatype_raw: i16 = load_i16(buf, 70u64, e)
+    let dt: NiftiType = NiftiType.from_code(datatype_raw)?
+    let bitpix: i16 = load_i16(buf, 72u64, e)
+    if bitpix != dt.bitpix() {
+        fail .BitpixMismatch { datatype: datatype_raw, expected_bitpix: dt.bitpix(), actual_bitpix: bitpix }
+    }
+
+    let pixdim: [f32; 8] = [0.0f32; 8]
+    i = 0u64
+    while i < 8u64 {
+        pixdim[i] = load_f32(buf, 76u64 + i * 4u64, e)
+        i += 1u64
+    }
+
+    let descrip: [u8; 80] = [0u8; 80]
+    i = 0u64
+    while i < 80u64 {
+        descrip[i] = buf[NIFTI1_DESCRIP_OFFSET + i]
+        i += 1u64
+    }
+    let aux_file: [u8; 24] = [0u8; 24]
+    i = 0u64
+    while i < 24u64 {
+        aux_file[i] = buf[NIFTI1_AUX_FILE_OFFSET + i]
+        i += 1u64
+    }
+    let srow_x: [f32; 4] = [
+        load_f32(buf, 280u64, e),
+        load_f32(buf, 284u64, e),
+        load_f32(buf, 288u64, e),
+        load_f32(buf, 292u64, e),
+    ]
+    let srow_y: [f32; 4] = [
+        load_f32(buf, 296u64, e),
+        load_f32(buf, 300u64, e),
+        load_f32(buf, 304u64, e),
+        load_f32(buf, 308u64, e),
+    ]
+    let srow_z: [f32; 4] = [
+        load_f32(buf, 312u64, e),
+        load_f32(buf, 316u64, e),
+        load_f32(buf, 320u64, e),
+        load_f32(buf, 324u64, e),
+    ]
+    let intent_name: [u8; 16] = [0u8; 16]
+    i = 0u64
+    while i < 16u64 {
+        intent_name[i] = buf[NIFTI1_INTENT_NAME_OFFSET + i]
+        i += 1u64
+    }
+
+    Nifti1Header {
+        sizeof_hdr: NIFTI1_SIZEOF_HDR,
+        data_type,
+        db_name,
+        extents: load_i32(buf, 32u64, e),
+        session_error: load_i16(buf, 36u64, e),
+        regular: buf[38u64],
+        dim_info: buf[39u64],
+        dim,
+        intent_p1: load_f32(buf, 56u64, e),
+        intent_p2: load_f32(buf, 60u64, e),
+        intent_p3: load_f32(buf, 64u64, e),
+        intent_code: load_i16(buf, 68u64, e),
+        datatype: datatype_raw,
+        bitpix,
+        slice_start: load_i16(buf, 74u64, e),
+        pixdim,
+        vox_offset: load_f32(buf, 108u64, e),
+        scl_slope: load_f32(buf, 112u64, e),
+        scl_inter: load_f32(buf, 116u64, e),
+        slice_end: load_i16(buf, 120u64, e),
+        slice_code: buf[122u64],
+        xyzt_units: buf[123u64],
+        cal_max: load_f32(buf, 124u64, e),
+        cal_min: load_f32(buf, 128u64, e),
+        slice_duration: load_f32(buf, 132u64, e),
+        toffset: load_f32(buf, 136u64, e),
+        glmax: load_i32(buf, 140u64, e),
+        glmin: load_i32(buf, 144u64, e),
+        descrip,
+        aux_file,
+        qform_code: load_i16(buf, 252u64, e),
+        sform_code: load_i16(buf, 254u64, e),
+        quatern_b: load_f32(buf, 256u64, e),
+        quatern_c: load_f32(buf, 260u64, e),
+        quatern_d: load_f32(buf, 264u64, e),
+        qoffset_x: load_f32(buf, 268u64, e),
+        qoffset_y: load_f32(buf, 272u64, e),
+        qoffset_z: load_f32(buf, 276u64, e),
+        srow_x,
+        srow_y,
+        srow_z,
+        intent_name,
+        magic,
+        endianness: e,
+    }
+}
+
+/// Storage layout (`SingleFile` for `"n+1\0"`, `HeaderPair` for `"ni1\0"`).
+pub fn Nifti1Header.kind(h: Nifti1Header) -> NiftiKind fails { NiftiError } {
+    classify_nifti1_magic(h.magic)?
+}
+
+/// Number of active dimensions (`1..=7`).
+pub fn Nifti1Header.ndim(h: Nifti1Header) -> u8 fails { NiftiError } {
+    if h.dim[0u64] < 1i16 || h.dim[0u64] > 7i16 {
+        fail .InvalidDimensions { index: 0u8, value: h.dim[0u64].to_i64() }
+    }
+    h.dim[0u64].to_u8()
+}
+
+/// Validated `NiftiType` for this header.
+pub fn Nifti1Header.data_type(h: Nifti1Header) -> NiftiType fails { NiftiError } {
+    NiftiType.from_code(h.datatype)?
+}
+
+/// Decoded spatial unit (`xyzt_units & 0x07`).
+pub fn Nifti1Header.space_unit(h: Nifti1Header) -> Unit fails { NiftiError } {
+    xyzt_space_unit(h.xyzt_units.to_i32())?
+}
+
+/// Decoded temporal unit (`xyzt_units & 0x38`).
+pub fn Nifti1Header.time_unit(h: Nifti1Header) -> Unit fails { NiftiError } {
+    xyzt_time_unit(h.xyzt_units.to_i32())?
+}
+
+/// Decoded slice acquisition order (`slice_code`).
+pub fn Nifti1Header.slice_order(h: Nifti1Header) -> SliceOrder fails { NiftiError } {
+    SliceOrder.from_code(h.slice_code.to_i32())?
+}
+
+/// Decoded statistical/semantic intent (`intent_code`).
+pub fn Nifti1Header.intent(h: Nifti1Header) -> Intent fails { NiftiError } {
+    Intent.from_code(h.intent_code.to_i32())?
+}
+
+/// Decoded `qform_code` (`XForm`).
+pub fn Nifti1Header.qform(h: Nifti1Header) -> XForm fails { NiftiError } {
+    XForm.from_code(h.qform_code.to_i32())?
+}
+
+/// Decoded `sform_code` (`XForm`).
+pub fn Nifti1Header.sform(h: Nifti1Header) -> XForm fails { NiftiError } {
+    XForm.from_code(h.sform_code.to_i32())?
+}
+
+/// Decoded MRI `dim_info` byte.
+@inline(always)
+pub fn Nifti1Header.dim_info_decoded(h: Nifti1Header) -> DimInfo {
+    DimInfo.from_byte(h.dim_info)
+}
+
+/// Total logical voxel count (`dim[1] * ... * dim[ndim]`), checked against `u64` overflow.
+pub fn Nifti1Header.voxel_count(h: Nifti1Header) -> u64 fails { NiftiError } {
+    let nd: u64 = h.ndim()?.to_u64()
+    let total: u64 = 1u64
+    let i: u64 = 1u64
+    while i <= nd {
+        let d: i16 = h.dim[i]
+        if d <= 0i16 {
+            fail .InvalidDimensions { index: i.to_u8(), value: d.to_i64() }
+        }
+        total = checked_mul_u64(total, d.to_u64())?
+        i += 1u64
+    }
+    total
+}
+
+/// Validated byte offset of the voxel data inside a `.nii` (or `.img`) stream.
+pub fn Nifti1Header.voxel_offset_bytes(h: Nifti1Header) -> u64 fails { NiftiError } {
+    let kind: NiftiKind = h.kind()?
+    let min_off: u64 = match kind {
+        .SingleFile => NIFTI1_MIN_VOX_OFFSET,
+        .HeaderPair => 0u64,
+    }
+    if !is_finite_f32(h.vox_offset) || h.vox_offset < 0.0f32 {
+        fail .InvalidVoxOffset { offset: -1i64, min_offset: min_off }
+    }
+    // Cap well below i64::MAX and ensure exact integer byte offset.
+    if h.vox_offset > 16_777_216.0f32 * 1024.0f32 {
+        fail .InvalidVoxOffset { offset: -1i64, min_offset: min_off }
+    }
+    let off_u64: u64 = h.vox_offset.to_u64()
+    if off_u64 < min_off {
+        fail .InvalidVoxOffset { offset: off_u64.to_i64(), min_offset: min_off }
+    }
+    off_u64
+}
+
+/// Total voxel payload size in bytes (`voxel_count * datatype.byte_size()`).
+pub fn Nifti1Header.volume_byte_len(h: Nifti1Header) -> u64 fails { NiftiError } {
+    let count: u64 = h.voxel_count()?
+    let dt: NiftiType = h.data_type()?
+    checked_mul_u64(count, dt.byte_size())?
+}
+
+/// Set `descrip[80]` from a byte slice (NUL-padded; fails with `InvalidWriterInput` if > 80 bytes).
+pub fn Nifti1Header.set_descrip(mut h: Nifti1Header, text: [u8]) fails { NiftiError } {
+    if text.len() > 80u64 {
+        fail .InvalidWriterInput
+    }
+    let i: u64 = 0u64
+    while i < 80u64 {
+        h.descrip[i] = if i < text.len() { text[i] } else { 0u8 }
+        i += 1u64
+    }
+}
+
+/// Copy `aux_file[24]` from a byte slice (NUL-padded; fails if > 24 bytes).
+pub fn Nifti1Header.set_aux_file(mut h: Nifti1Header, text: [u8]) fails { NiftiError } {
+    if text.len() > 24u64 {
+        fail .InvalidWriterInput
+    }
+    let i: u64 = 0u64
+    while i < 24u64 {
+        h.aux_file[i] = if i < text.len() { text[i] } else { 0u8 }
+        i += 1u64
+    }
+}
+
+/// Normalize `pixdim[0]` (`qfac`): if not `-1.0`, set to `1.0` (matching `nifti-rs` `fix()`).
+pub fn Nifti1Header.fix(mut h: Nifti1Header) {
+    if h.pixdim[0u64] != -1.0f32 && h.pixdim[0u64] != 1.0f32 {
+        h.pixdim[0u64] = 1.0f32
+    }
+}
+
+/// Convert a `Nifti1Header` to normalized `NiftiMeta`.
+pub fn Nifti1Header.to_meta(h: Nifti1Header) -> NiftiMeta fails { NiftiError } {
+    let kind: NiftiKind = h.kind()?
+    let ndim: u8 = h.ndim()?
+    let dt: NiftiType = h.data_type()?
+    if h.bitpix != dt.bitpix() {
+        fail .BitpixMismatch { datatype: h.datatype, expected_bitpix: dt.bitpix(), actual_bitpix: h.bitpix }
+    }
+    let vox_off: u64 = h.voxel_offset_bytes()?
+    let dims: [u64; 7] = [1u64; 7]
+    let i: u64 = 0u64
+    while i < ndim.to_u64() {
+        let d: i16 = h.dim[i + 1u64]
+        if d <= 0i16 {
+            fail .InvalidDimensions { index: (i + 1u64).to_u8(), value: d.to_i64() }
+        }
+        dims[i] = d.to_u64()
+        i += 1u64
+    }
+    let pd: [f64; 8] = [0.0f64; 8]
+    i = 0u64
+    while i < 8u64 {
+        pd[i] = h.pixdim[i].to_f64()
+        i += 1u64
+    }
+    NiftiMeta {
+        version: .Nifti1,
+        kind,
+        endianness: h.endianness,
+        ndim,
+        dims,
+        pixdim: pd,
+        datatype: dt,
+        bitpix: h.bitpix,
+        vox_offset: vox_off,
+        scl_slope: h.scl_slope.to_f64(),
+        scl_inter: h.scl_inter.to_f64(),
+        scl_slope_f32: h.scl_slope,
+        scl_inter_f32: h.scl_inter,
+        qform_code: h.qform_code.to_i32(),
+        sform_code: h.sform_code.to_i32(),
+        quatern_b: h.quatern_b.to_f64(),
+        quatern_c: h.quatern_c.to_f64(),
+        quatern_d: h.quatern_d.to_f64(),
+        qoffset_x: h.qoffset_x.to_f64(),
+        qoffset_y: h.qoffset_y.to_f64(),
+        qoffset_z: h.qoffset_z.to_f64(),
+        srow_x: [h.srow_x[0u64].to_f64(), h.srow_x[1u64].to_f64(), h.srow_x[2u64].to_f64(), h.srow_x[3u64].to_f64()],
+        srow_y: [h.srow_y[0u64].to_f64(), h.srow_y[1u64].to_f64(), h.srow_y[2u64].to_f64(), h.srow_y[3u64].to_f64()],
+        srow_z: [h.srow_z[0u64].to_f64(), h.srow_z[1u64].to_f64(), h.srow_z[2u64].to_f64(), h.srow_z[3u64].to_f64()],
+        xyzt_units: h.xyzt_units.to_i32(),
+        slice_code: h.slice_code.to_i32(),
+        intent_code: h.intent_code.to_i32(),
+        dim_info: h.dim_info,
+        cal_min: h.cal_min.to_f64(),
+        cal_max: h.cal_max.to_f64(),
+        slice_duration: h.slice_duration.to_f64(),
+        toffset: h.toffset.to_f64(),
+        slice_start: h.slice_start.to_i64(),
+        slice_end: h.slice_end.to_i64(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// NIfTI-2 Header (`540` bytes, all official `nifti2.h` fields)
+// ---------------------------------------------------------------------------
+
+/// Complete NIH NIfTI-2 540-byte binary header with automatic LE/BE decoding.
+@derive(Copy, Eq, Show)
+pub struct Nifti2Header {
+    pub sizeof_hdr: i32,
+    pub magic: [u8; 8],
+    pub datatype: i16,
+    pub bitpix: i16,
+    pub dim: [i64; 8],
+    pub intent_p1: f64,
+    pub intent_p2: f64,
+    pub intent_p3: f64,
+    pub pixdim: [f64; 8],
+    pub vox_offset: i64,
+    pub scl_slope: f64,
+    pub scl_inter: f64,
+    pub cal_max: f64,
+    pub cal_min: f64,
+    pub slice_duration: f64,
+    pub toffset: f64,
+    pub slice_start: i64,
+    pub slice_end: i64,
+    pub descrip: [u8; 80],
+    pub aux_file: [u8; 24],
+    pub qform_code: i32,
+    pub sform_code: i32,
+    pub quatern_b: f64,
+    pub quatern_c: f64,
+    pub quatern_d: f64,
+    pub qoffset_x: f64,
+    pub qoffset_y: f64,
+    pub qoffset_z: f64,
+    pub srow_x: [f64; 4],
+    pub srow_y: [f64; 4],
+    pub srow_z: [f64; 4],
+    pub slice_code: i32,
+    pub xyzt_units: i32,
+    pub intent_code: i32,
+    pub intent_name: [u8; 16],
+    pub dim_info: u8,
+    pub unused_str: [u8; 15],
+    pub endianness: Endianness,
+}
+
+/// Construct a default single-file Little-Endian NIfTI-2 header (`"n+2\0\r\n\x1a\n"`,
+/// `vox_offset = 544`, identity `sform`, `datatype = Float32`).
+pub fn Nifti2Header.default() -> Nifti2Header {
+    Nifti2Header {
+        sizeof_hdr: NIFTI2_SIZEOF_HDR,
+        magic: [0x6eu8, 0x2bu8, 0x32u8, 0x00u8, 0x0du8, 0x0au8, 0x1au8, 0x0au8],
+        datatype: 16i16,
+        bitpix: 32i16,
+        dim: [3i64, 1i64, 1i64, 1i64, 1i64, 1i64, 1i64, 1i64],
+        intent_p1: 0.0f64,
+        intent_p2: 0.0f64,
+        intent_p3: 0.0f64,
+        pixdim: [1.0f64, 1.0f64, 1.0f64, 1.0f64, 1.0f64, 1.0f64, 1.0f64, 1.0f64],
+        vox_offset: 544i64,
+        scl_slope: 0.0f64,
+        scl_inter: 0.0f64,
+        cal_max: 0.0f64,
+        cal_min: 0.0f64,
+        slice_duration: 0.0f64,
+        toffset: 0.0f64,
+        slice_start: 0i64,
+        slice_end: 0i64,
+        descrip: [0u8; 80],
+        aux_file: [0u8; 24],
+        qform_code: 0i32,
+        sform_code: 1i32,
+        quatern_b: 0.0f64,
+        quatern_c: 0.0f64,
+        quatern_d: 0.0f64,
+        qoffset_x: 0.0f64,
+        qoffset_y: 0.0f64,
+        qoffset_z: 0.0f64,
+        srow_x: [1.0f64, 0.0f64, 0.0f64, 0.0f64],
+        srow_y: [0.0f64, 1.0f64, 0.0f64, 0.0f64],
+        srow_z: [0.0f64, 0.0f64, 1.0f64, 0.0f64],
+        slice_code: 0i32,
+        xyzt_units: 0i32,
+        intent_code: 0i32,
+        intent_name: [0u8; 16],
+        dim_info: 0u8,
+        unused_str: [0u8; 15],
+        endianness: .Little,
+    }
+}
+
+/// Parse a 540-byte NIfTI-2 header from `buf` with automatic LE/BE detection via `sizeof_hdr`.
+pub fn Nifti2Header.parse(buf: [u8]) -> Nifti2Header fails { NiftiError } {
+    check_avail(buf, 0u64, NIFTI2_HEADER_LEN)?
+    let probe: HeaderProbe = probe_header(buf)?
+    if probe.version != .Nifti2 {
+        fail .VersionMismatch { expected: .Nifti2, actual: probe.version }
+    }
+    let e: Endianness = probe.endianness
+
+    let magic: [u8; 8] = [
+        buf[4u64], buf[5u64], buf[6u64], buf[7u64],
+        buf[8u64], buf[9u64], buf[10u64], buf[11u64],
+    ]
+    let _ = classify_nifti2_magic(magic)?
+
+    let datatype_raw: i16 = load_i16(buf, 12u64, e)
+    let dt: NiftiType = NiftiType.from_code(datatype_raw)?
+    let bitpix: i16 = load_i16(buf, 14u64, e)
+    if bitpix != dt.bitpix() {
+        fail .BitpixMismatch { datatype: datatype_raw, expected_bitpix: dt.bitpix(), actual_bitpix: bitpix }
+    }
+
+    let dim: [i64; 8] = [0i64; 8]
+    let i: u64 = 0u64
+    while i < 8u64 {
+        dim[i] = load_i64(buf, 16u64 + i * 8u64, e)
+        i += 1u64
+    }
+    let ndim_i64: i64 = dim[0u64]
+    if ndim_i64 < 1i64 || ndim_i64 > 7i64 {
+        fail .InvalidDimensions { index: 0u8, value: ndim_i64 }
+    }
+    let ndim: u64 = ndim_i64.to_u64()
+    i = 1u64
+    while i <= ndim {
+        if dim[i] <= 0i64 {
+            fail .InvalidDimensions { index: i.to_u8(), value: dim[i] }
+        }
+        i += 1u64
+    }
+
+    let pixdim: [f64; 8] = [0.0f64; 8]
+    i = 0u64
+    while i < 8u64 {
+        pixdim[i] = load_f64(buf, 104u64 + i * 8u64, e)
+        i += 1u64
+    }
+
+    let descrip: [u8; 80] = [0u8; 80]
+    i = 0u64
+    while i < 80u64 {
+        descrip[i] = buf[NIFTI2_DESCRIP_OFFSET + i]
+        i += 1u64
+    }
+    let aux_file: [u8; 24] = [0u8; 24]
+    i = 0u64
+    while i < 24u64 {
+        aux_file[i] = buf[NIFTI2_AUX_FILE_OFFSET + i]
+        i += 1u64
+    }
+    let srow_x: [f64; 4] = [
+        load_f64(buf, 400u64, e),
+        load_f64(buf, 408u64, e),
+        load_f64(buf, 416u64, e),
+        load_f64(buf, 424u64, e),
+    ]
+    let srow_y: [f64; 4] = [
+        load_f64(buf, 432u64, e),
+        load_f64(buf, 440u64, e),
+        load_f64(buf, 448u64, e),
+        load_f64(buf, 456u64, e),
+    ]
+    let srow_z: [f64; 4] = [
+        load_f64(buf, 464u64, e),
+        load_f64(buf, 472u64, e),
+        load_f64(buf, 480u64, e),
+        load_f64(buf, 488u64, e),
+    ]
+    let intent_name: [u8; 16] = [0u8; 16]
+    i = 0u64
+    while i < 16u64 {
+        intent_name[i] = buf[NIFTI2_INTENT_NAME_OFFSET + i]
+        i += 1u64
+    }
+    let unused_str: [u8; 15] = [0u8; 15]
+    i = 0u64
+    while i < 15u64 {
+        unused_str[i] = buf[525u64 + i]
+        i += 1u64
+    }
+
+    Nifti2Header {
+        sizeof_hdr: NIFTI2_SIZEOF_HDR,
+        magic,
+        datatype: datatype_raw,
+        bitpix,
+        dim,
+        intent_p1: load_f64(buf, 80u64, e),
+        intent_p2: load_f64(buf, 88u64, e),
+        intent_p3: load_f64(buf, 96u64, e),
+        pixdim,
+        vox_offset: load_i64(buf, 168u64, e),
+        scl_slope: load_f64(buf, 176u64, e),
+        scl_inter: load_f64(buf, 184u64, e),
+        cal_max: load_f64(buf, 192u64, e),
+        cal_min: load_f64(buf, 200u64, e),
+        slice_duration: load_f64(buf, 208u64, e),
+        toffset: load_f64(buf, 216u64, e),
+        slice_start: load_i64(buf, 224u64, e),
+        slice_end: load_i64(buf, 232u64, e),
+        descrip,
+        aux_file,
+        qform_code: load_i32(buf, 344u64, e),
+        sform_code: load_i32(buf, 348u64, e),
+        quatern_b: load_f64(buf, 352u64, e),
+        quatern_c: load_f64(buf, 360u64, e),
+        quatern_d: load_f64(buf, 368u64, e),
+        qoffset_x: load_f64(buf, 376u64, e),
+        qoffset_y: load_f64(buf, 384u64, e),
+        qoffset_z: load_f64(buf, 392u64, e),
+        srow_x,
+        srow_y,
+        srow_z,
+        slice_code: load_i32(buf, 496u64, e),
+        xyzt_units: load_i32(buf, 500u64, e),
+        intent_code: load_i32(buf, 504u64, e),
+        intent_name,
+        dim_info: buf[524u64],
+        unused_str,
+        endianness: e,
+    }
+}
+
+/// Storage layout (`SingleFile` for `"n+2\0\r\n\x1a\n"`, `HeaderPair` for `"ni2\0\r\n\x1a\n"`).
+pub fn Nifti2Header.kind(h: Nifti2Header) -> NiftiKind fails { NiftiError } {
+    classify_nifti2_magic(h.magic)?
+}
+
+/// Number of active dimensions (`1..=7`).
+pub fn Nifti2Header.ndim(h: Nifti2Header) -> u8 fails { NiftiError } {
+    if h.dim[0u64] < 1i64 || h.dim[0u64] > 7i64 {
+        fail .InvalidDimensions { index: 0u8, value: h.dim[0u64] }
+    }
+    h.dim[0u64].to_u8()
+}
+
+/// Validated `NiftiType` for this header.
+pub fn Nifti2Header.data_type(h: Nifti2Header) -> NiftiType fails { NiftiError } {
+    NiftiType.from_code(h.datatype)?
+}
+
+/// Decoded spatial unit (`xyzt_units & 0x07`).
+pub fn Nifti2Header.space_unit(h: Nifti2Header) -> Unit fails { NiftiError } {
+    xyzt_space_unit(h.xyzt_units)?
+}
+
+/// Decoded temporal unit (`xyzt_units & 0x38`).
+pub fn Nifti2Header.time_unit(h: Nifti2Header) -> Unit fails { NiftiError } {
+    xyzt_time_unit(h.xyzt_units)?
+}
+
+/// Decoded slice acquisition order (`slice_code`).
+pub fn Nifti2Header.slice_order(h: Nifti2Header) -> SliceOrder fails { NiftiError } {
+    SliceOrder.from_code(h.slice_code)?
+}
+
+/// Decoded statistical/semantic intent (`intent_code`).
+pub fn Nifti2Header.intent(h: Nifti2Header) -> Intent fails { NiftiError } {
+    Intent.from_code(h.intent_code)?
+}
+
+/// Decoded `qform_code` (`XForm`).
+pub fn Nifti2Header.qform(h: Nifti2Header) -> XForm fails { NiftiError } {
+    XForm.from_code(h.qform_code)?
+}
+
+/// Decoded `sform_code` (`XForm`).
+pub fn Nifti2Header.sform(h: Nifti2Header) -> XForm fails { NiftiError } {
+    XForm.from_code(h.sform_code)?
+}
+
+/// Decoded MRI `dim_info` byte.
+@inline(always)
+pub fn Nifti2Header.dim_info_decoded(h: Nifti2Header) -> DimInfo {
+    DimInfo.from_byte(h.dim_info)
+}
+
+/// Total logical voxel count (`dim[1] * ... * dim[ndim]`), checked against `u64` overflow.
+pub fn Nifti2Header.voxel_count(h: Nifti2Header) -> u64 fails { NiftiError } {
+    let nd: u64 = h.ndim()?.to_u64()
+    let total: u64 = 1u64
+    let i: u64 = 1u64
+    while i <= nd {
+        let d: i64 = h.dim[i]
+        if d <= 0i64 {
+            fail .InvalidDimensions { index: i.to_u8(), value: d }
+        }
+        total = checked_mul_u64(total, d.to_u64())?
+        i += 1u64
+    }
+    total
+}
+
+/// Validated byte offset of the voxel data inside a `.nii` (or `.img`) stream.
+pub fn Nifti2Header.voxel_offset_bytes(h: Nifti2Header) -> u64 fails { NiftiError } {
+    let kind: NiftiKind = h.kind()?
+    let min_off: u64 = match kind {
+        .SingleFile => NIFTI2_MIN_VOX_OFFSET,
+        .HeaderPair => 0u64,
+    }
+    if h.vox_offset < 0i64 || h.vox_offset.to_u64() < min_off {
+        fail .InvalidVoxOffset { offset: h.vox_offset, min_offset: min_off }
+    }
+    h.vox_offset.to_u64()
+}
+
+/// Total voxel payload size in bytes (`voxel_count * datatype.byte_size()`).
+pub fn Nifti2Header.volume_byte_len(h: Nifti2Header) -> u64 fails { NiftiError } {
+    let count: u64 = h.voxel_count()?
+    let dt: NiftiType = h.data_type()?
+    checked_mul_u64(count, dt.byte_size())?
+}
+
+/// Set `descrip[80]` from a byte slice (NUL-padded; fails if > 80 bytes).
+pub fn Nifti2Header.set_descrip(mut h: Nifti2Header, text: [u8]) fails { NiftiError } {
+    if text.len() > 80u64 {
+        fail .InvalidWriterInput
+    }
+    let i: u64 = 0u64
+    while i < 80u64 {
+        h.descrip[i] = if i < text.len() { text[i] } else { 0u8 }
+        i += 1u64
+    }
+}
+
+/// Normalize `pixdim[0]` (`qfac`): if not `-1.0`, set to `1.0`.
+pub fn Nifti2Header.fix(mut h: Nifti2Header) {
+    if h.pixdim[0u64] != -1.0f64 && h.pixdim[0u64] != 1.0f64 {
+        h.pixdim[0u64] = 1.0f64
+    }
+}
+
+/// Convert a `Nifti2Header` to normalized `NiftiMeta`.
+pub fn Nifti2Header.to_meta(h: Nifti2Header) -> NiftiMeta fails { NiftiError } {
+    let kind: NiftiKind = h.kind()?
+    let ndim: u8 = h.ndim()?
+    let dt: NiftiType = h.data_type()?
+    if h.bitpix != dt.bitpix() {
+        fail .BitpixMismatch { datatype: h.datatype, expected_bitpix: dt.bitpix(), actual_bitpix: h.bitpix }
+    }
+    let vox_off: u64 = h.voxel_offset_bytes()?
+    let dims: [u64; 7] = [1u64; 7]
+    let i: u64 = 0u64
+    while i < ndim.to_u64() {
+        let d: i64 = h.dim[i + 1u64]
+        if d <= 0i64 {
+            fail .InvalidDimensions { index: (i + 1u64).to_u8(), value: d }
+        }
+        dims[i] = d.to_u64()
+        i += 1u64
+    }
+    NiftiMeta {
+        version: .Nifti2,
+        kind,
+        endianness: h.endianness,
+        ndim,
+        dims,
+        pixdim: h.pixdim,
+        datatype: dt,
+        bitpix: h.bitpix,
+        vox_offset: vox_off,
+        scl_slope: h.scl_slope,
+        scl_inter: h.scl_inter,
+        scl_slope_f32: h.scl_slope.to_f32(),
+        scl_inter_f32: h.scl_inter.to_f32(),
+        qform_code: h.qform_code,
+        sform_code: h.sform_code,
+        quatern_b: h.quatern_b,
+        quatern_c: h.quatern_c,
+        quatern_d: h.quatern_d,
+        qoffset_x: h.qoffset_x,
+        qoffset_y: h.qoffset_y,
+        qoffset_z: h.qoffset_z,
+        srow_x: h.srow_x,
+        srow_y: h.srow_y,
+        srow_z: h.srow_z,
+        xyzt_units: h.xyzt_units,
+        slice_code: h.slice_code,
+        intent_code: h.intent_code,
+        dim_info: h.dim_info,
+        cal_min: h.cal_min,
+        cal_max: h.cal_max,
+        slice_duration: h.slice_duration,
+        toffset: h.toffset,
+        slice_start: h.slice_start,
+        slice_end: h.slice_end,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unified Normalized Header Metadata (`NiftiMeta`)
+// ---------------------------------------------------------------------------
+
+/// Version-agnostic normalized metadata parsed from either NIfTI-1 or NIfTI-2.
+@derive(Copy, Eq, Show)
+pub struct NiftiMeta {
+    pub version: NiftiVersion,
+    pub kind: NiftiKind,
+    pub endianness: Endianness,
+    pub ndim: u8,
+    pub dims: [u64; 7],
+    pub pixdim: [f64; 8],
+    pub datatype: NiftiType,
+    pub bitpix: i16,
+    pub vox_offset: u64,
+    pub scl_slope: f64,
+    pub scl_inter: f64,
+    pub scl_slope_f32: f32,
+    pub scl_inter_f32: f32,
+    pub qform_code: i32,
+    pub sform_code: i32,
+    pub quatern_b: f64,
+    pub quatern_c: f64,
+    pub quatern_d: f64,
+    pub qoffset_x: f64,
+    pub qoffset_y: f64,
+    pub qoffset_z: f64,
+    pub srow_x: [f64; 4],
+    pub srow_y: [f64; 4],
+    pub srow_z: [f64; 4],
+    pub xyzt_units: i32,
+    pub slice_code: i32,
+    pub intent_code: i32,
+    pub dim_info: u8,
+    pub cal_min: f64,
+    pub cal_max: f64,
+    pub slice_duration: f64,
+    pub toffset: f64,
+    pub slice_start: i64,
+    pub slice_end: i64,
+}
+
+/// Fast zero-alloc parser directly from raw NIfTI-1 bytes to `NiftiMeta`
+/// without copying the 80B `descrip`, 24B `aux_file`, or 16B `intent_name`.
+pub fn parse_nifti1_meta(buf: [u8]) -> NiftiMeta fails { NiftiError } {
+    check_avail(buf, 0u64, NIFTI1_HEADER_LEN)?
+    let probe: HeaderProbe = probe_header(buf)?
+    if probe.version != .Nifti1 {
+        fail .VersionMismatch { expected: .Nifti1, actual: probe.version }
+    }
+    let e: Endianness = probe.endianness
+    let magic: [u8; 4] = [buf[344u64], buf[345u64], buf[346u64], buf[347u64]]
+    let kind: NiftiKind = classify_nifti1_magic(magic)?
+
+    let ndim_i16: i16 = load_i16(buf, 40u64, e)
+    if ndim_i16 < 1i16 || ndim_i16 > 7i16 {
+        fail .InvalidDimensions { index: 0u8, value: ndim_i16.to_i64() }
+    }
+    let ndim: u8 = ndim_i16.to_u8()
+    let dims: [u64; 7] = [1u64; 7]
+    let i: u64 = 0u64
+    while i < ndim.to_u64() {
+        let d: i16 = load_i16(buf, 42u64 + i * 2u64, e)
+        if d <= 0i16 {
+            fail .InvalidDimensions { index: (i + 1u64).to_u8(), value: d.to_i64() }
+        }
+        dims[i] = d.to_u64()
+        i += 1u64
+    }
+
+    let datatype_raw: i16 = load_i16(buf, 70u64, e)
+    let dt: NiftiType = NiftiType.from_code(datatype_raw)?
+    let bitpix: i16 = load_i16(buf, 72u64, e)
+    if bitpix != dt.bitpix() {
+        fail .BitpixMismatch { datatype: datatype_raw, expected_bitpix: dt.bitpix(), actual_bitpix: bitpix }
+    }
+
+    let vox_off_f32: f32 = load_f32(buf, 108u64, e)
+    let min_off: u64 = match kind {
+        .SingleFile => NIFTI1_MIN_VOX_OFFSET,
+        .HeaderPair => 0u64,
+    }
+    if !is_finite_f32(vox_off_f32) || vox_off_f32 < 0.0f32 || vox_off_f32 > 16_777_216.0f32 * 1024.0f32 {
+        fail .InvalidVoxOffset { offset: -1i64, min_offset: min_off }
+    }
+    let vox_offset: u64 = vox_off_f32.to_u64()
+    if vox_offset < min_off {
+        fail .InvalidVoxOffset { offset: vox_offset.to_i64(), min_offset: min_off }
+    }
+
+    let pixdim: [f64; 8] = [0.0f64; 8]
+    i = 0u64
+    while i < 8u64 {
+        pixdim[i] = load_f32(buf, 76u64 + i * 4u64, e).to_f64()
+        i += 1u64
+    }
+
+    let slope_f32: f32 = load_f32(buf, 112u64, e)
+    let inter_f32: f32 = load_f32(buf, 116u64, e)
+
+    NiftiMeta {
+        version: .Nifti1,
+        kind,
+        endianness: e,
+        ndim,
+        dims,
+        pixdim,
+        datatype: dt,
+        bitpix,
+        vox_offset,
+        scl_slope: slope_f32.to_f64(),
+        scl_inter: inter_f32.to_f64(),
+        scl_slope_f32: slope_f32,
+        scl_inter_f32: inter_f32,
+        qform_code: load_i16(buf, 252u64, e).to_i32(),
+        sform_code: load_i16(buf, 254u64, e).to_i32(),
+        quatern_b: load_f32(buf, 256u64, e).to_f64(),
+        quatern_c: load_f32(buf, 260u64, e).to_f64(),
+        quatern_d: load_f32(buf, 264u64, e).to_f64(),
+        qoffset_x: load_f32(buf, 268u64, e).to_f64(),
+        qoffset_y: load_f32(buf, 272u64, e).to_f64(),
+        qoffset_z: load_f32(buf, 276u64, e).to_f64(),
+        srow_x: [
+            load_f32(buf, 280u64, e).to_f64(),
+            load_f32(buf, 284u64, e).to_f64(),
+            load_f32(buf, 288u64, e).to_f64(),
+            load_f32(buf, 292u64, e).to_f64(),
+        ],
+        srow_y: [
+            load_f32(buf, 296u64, e).to_f64(),
+            load_f32(buf, 300u64, e).to_f64(),
+            load_f32(buf, 304u64, e).to_f64(),
+            load_f32(buf, 308u64, e).to_f64(),
+        ],
+        srow_z: [
+            load_f32(buf, 312u64, e).to_f64(),
+            load_f32(buf, 316u64, e).to_f64(),
+            load_f32(buf, 320u64, e).to_f64(),
+            load_f32(buf, 324u64, e).to_f64(),
+        ],
+        xyzt_units: buf[123u64].to_i32(),
+        slice_code: buf[122u64].to_i32(),
+        intent_code: load_i16(buf, 68u64, e).to_i32(),
+        dim_info: buf[39u64],
+        cal_min: load_f32(buf, 128u64, e).to_f64(),
+        cal_max: load_f32(buf, 124u64, e).to_f64(),
+        slice_duration: load_f32(buf, 132u64, e).to_f64(),
+        toffset: load_f32(buf, 136u64, e).to_f64(),
+        slice_start: load_i16(buf, 74u64, e).to_i64(),
+        slice_end: load_i16(buf, 120u64, e).to_i64(),
+    }
+}
+
+/// Fast zero-alloc parser directly from raw NIfTI-2 bytes to `NiftiMeta`.
+pub fn parse_nifti2_meta(buf: [u8]) -> NiftiMeta fails { NiftiError } {
+    check_avail(buf, 0u64, NIFTI2_HEADER_LEN)?
+    let probe: HeaderProbe = probe_header(buf)?
+    if probe.version != .Nifti2 {
+        fail .VersionMismatch { expected: .Nifti2, actual: probe.version }
+    }
+    let e: Endianness = probe.endianness
+    let magic: [u8; 8] = [
+        buf[4u64], buf[5u64], buf[6u64], buf[7u64],
+        buf[8u64], buf[9u64], buf[10u64], buf[11u64],
+    ]
+    let kind: NiftiKind = classify_nifti2_magic(magic)?
+
+    let datatype_raw: i16 = load_i16(buf, 12u64, e)
+    let dt: NiftiType = NiftiType.from_code(datatype_raw)?
+    let bitpix: i16 = load_i16(buf, 14u64, e)
+    if bitpix != dt.bitpix() {
+        fail .BitpixMismatch { datatype: datatype_raw, expected_bitpix: dt.bitpix(), actual_bitpix: bitpix }
+    }
+
+    let ndim_i64: i64 = load_i64(buf, 16u64, e)
+    if ndim_i64 < 1i64 || ndim_i64 > 7i64 {
+        fail .InvalidDimensions { index: 0u8, value: ndim_i64 }
+    }
+    let ndim: u8 = ndim_i64.to_u8()
+    let dims: [u64; 7] = [1u64; 7]
+    let i: u64 = 0u64
+    while i < ndim.to_u64() {
+        let d: i64 = load_i64(buf, 24u64 + i * 8u64, e)
+        if d <= 0i64 {
+            fail .InvalidDimensions { index: (i + 1u64).to_u8(), value: d }
+        }
+        dims[i] = d.to_u64()
+        i += 1u64
+    }
+
+    let min_off: u64 = match kind {
+        .SingleFile => NIFTI2_MIN_VOX_OFFSET,
+        .HeaderPair => 0u64,
+    }
+    let vox_off_i64: i64 = load_i64(buf, 168u64, e)
+    if vox_off_i64 < 0i64 || vox_off_i64.to_u64() < min_off {
+        fail .InvalidVoxOffset { offset: vox_off_i64, min_offset: min_off }
+    }
+
+    let pixdim: [f64; 8] = [0.0f64; 8]
+    i = 0u64
+    while i < 8u64 {
+        pixdim[i] = load_f64(buf, 104u64 + i * 8u64, e)
+        i += 1u64
+    }
+
+    let slope: f64 = load_f64(buf, 176u64, e)
+    let inter: f64 = load_f64(buf, 184u64, e)
+
+    NiftiMeta {
+        version: .Nifti2,
+        kind,
+        endianness: e,
+        ndim,
+        dims,
+        pixdim,
+        datatype: dt,
+        bitpix,
+        vox_offset: vox_off_i64.to_u64(),
+        scl_slope: slope,
+        scl_inter: inter,
+        scl_slope_f32: slope.to_f32(),
+        scl_inter_f32: inter.to_f32(),
+        qform_code: load_i32(buf, 344u64, e),
+        sform_code: load_i32(buf, 348u64, e),
+        quatern_b: load_f64(buf, 352u64, e),
+        quatern_c: load_f64(buf, 360u64, e),
+        quatern_d: load_f64(buf, 368u64, e),
+        qoffset_x: load_f64(buf, 376u64, e),
+        qoffset_y: load_f64(buf, 384u64, e),
+        qoffset_z: load_f64(buf, 392u64, e),
+        srow_x: [
+            load_f64(buf, 400u64, e),
+            load_f64(buf, 408u64, e),
+            load_f64(buf, 416u64, e),
+            load_f64(buf, 424u64, e),
+        ],
+        srow_y: [
+            load_f64(buf, 432u64, e),
+            load_f64(buf, 440u64, e),
+            load_f64(buf, 448u64, e),
+            load_f64(buf, 456u64, e),
+        ],
+        srow_z: [
+            load_f64(buf, 464u64, e),
+            load_f64(buf, 472u64, e),
+            load_f64(buf, 480u64, e),
+            load_f64(buf, 488u64, e),
+        ],
+        xyzt_units: load_i32(buf, 500u64, e),
+        slice_code: load_i32(buf, 496u64, e),
+        intent_code: load_i32(buf, 504u64, e),
+        dim_info: buf[524u64],
+        cal_min: load_f64(buf, 200u64, e),
+        cal_max: load_f64(buf, 192u64, e),
+        slice_duration: load_f64(buf, 208u64, e),
+        toffset: load_f64(buf, 216u64, e),
+        slice_start: load_i64(buf, 224u64, e),
+        slice_end: load_i64(buf, 232u64, e),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Copy TLV Extension Iterator (`esize`, `ecode`, `data`)
+// ---------------------------------------------------------------------------
+
+/// Zero-copy view of one NIfTI TLV extension record (`esize`, `ecode`, `data`).
+@derive(Copy)
+pub struct ExtensionView {
+    /// Declared total record byte length (`>= 16`, multiple of `16`, includes 8B header).
+    pub esize: i32,
+    /// Numeric extension code (`NIFTI_ECODE_*`).
+    pub ecode: i32,
+    /// Zero-copy payload slice (`esize - 8` bytes).
+    pub data: [u8],
+}
+
+/// Classify `ecode` into a typed `ExtensionCode`.
+@inline(always)
+pub fn ExtensionView.code_kind(ext: ExtensionView) -> ExtensionCode {
+    ExtensionCode.from_code(ext.ecode)
+}
+
+/// Zero-copy prefix of `data` up to the first NUL byte.
+@inline(always)
+pub fn ExtensionView.data_trimmed(ext: ExtensionView) -> [u8] {
+    trim_nul_bytes(ext.data)
+}
+
+/// Zero-allocation `@derive(Copy)` streaming iterator over NIfTI TLV extensions
+/// present between `ext_start` (`352` or `544`) and `ext_end` (`vox_offset`) when
+/// `extender[0] != 0`.
+@derive(Copy)
+pub struct ExtensionIter {
+    priv buf: [u8],
+    priv pos: u64,
+    priv end: u64,
+    priv endianness: Endianness,
+    priv max_extensions: u32,
+    priv yielded: u32,
+}
+
+/// Construct an `ExtensionIter` over `buf[start..end]` with byte order `endianness`.
+@inline(always)
+pub fn ExtensionIter.new(
+    buf: [u8],
+    start: u64,
+    end: u64,
+    endianness: Endianness,
+    max_extensions: u32,
+) -> ExtensionIter {
+    let clamped_end: u64 = if end > buf.len() { buf.len() } else { end }
+    let clamped_start: u64 = if start > clamped_end { clamped_end } else { start }
+    ExtensionIter {
+        buf,
+        pos: clamped_start,
+        end: clamped_end,
+        endianness,
+        max_extensions,
+        yielded: 0u32,
+    }
+}
+
+/// Yield the next zero-copy `ExtensionView`, validating `esize >= 16`, `esize % 16 == 0`,
+/// bounds within `[pos, end]`, and `max_extensions`.
+pub fn ExtensionIter.next(mut it: ExtensionIter) -> Option<ExtensionView> fails { NiftiError } {
+    if it.pos >= it.end {
+        return .None
+    }
+    if it.yielded >= it.max_extensions {
+        fail .ExtensionLimitExceeded { max: it.max_extensions }
+    }
+    if it.end - it.pos < NIFTI_EXT_HEADER_LEN {
+        fail .InvalidExtension { offset: it.pos, esize: 0i32 }
+    }
+    let esize: i32 = load_i32(it.buf, it.pos, it.endianness)
+    let ecode: i32 = load_i32(it.buf, it.pos + 4u64, it.endianness)
+    if esize < 16i32 || (esize & 15i32) != 0i32 {
+        fail .InvalidExtension { offset: it.pos, esize }
+    }
+    let esize_u64: u64 = esize.to_u64()
+    if esize_u64 > it.end - it.pos {
+        fail .InvalidExtension { offset: it.pos, esize }
+    }
+    let data_start: u64 = it.pos + NIFTI_EXT_HEADER_LEN
+    let next_pos: u64 = it.pos + esize_u64
+    it.pos = next_pos
+    it.yielded += 1u32
+    .Some(ExtensionView {
+        esize,
+        ecode,
+        data: it.buf[data_start..next_pos],
+    })
+}

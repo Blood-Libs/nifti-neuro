@@ -1,0 +1,706 @@
+/// Canonical binary writers for NIH NIfTI-1 (`348`-byte header) and NIfTI-2
+/// (`540`-byte header) datasets supporting Little-Endian and Big-Endian byte
+/// order, 16-byte-aligned TLV extensions (`esize`/`ecode`), all direct voxel
+/// datatypes, and optional `.nii.gz` gzip compression via `std.compress.gzip`.
+namespace nifti_neuro
+
+// ---------------------------------------------------------------------------
+// Owned Extension Payload for Writers
+// ---------------------------------------------------------------------------
+
+/// Owned NIfTI TLV extension ready to be serialized with 16-byte alignment.
+pub struct OwnedExtension {
+    pub ecode: i32,
+    pub padded_esize: i32,
+    pub data: Vec<u8>,
+}
+
+/// Construct a 16-byte-aligned `OwnedExtension` from `ecode` and raw `payload`
+/// (zero-padded so `esize = 8 + data.len()` is a positive multiple of `16`).
+pub fn OwnedExtension.new(ecode: i32, payload: [u8]) -> OwnedExtension fails { NiftiError } {
+    let raw_total: u64 = checked_add_u64(NIFTI_EXT_HEADER_LEN, payload.len())?
+    let aligned: u64 = align16_u64(raw_total)?
+    let esize_u64: u64 = if aligned < 16u64 { 16u64 } else { aligned }
+    if esize_u64 > std.i32.MAX.to_u64() {
+        fail .InvalidWriterInput
+    }
+    let data_len: u64 = esize_u64 - NIFTI_EXT_HEADER_LEN
+    let data: Vec<u8> = Vec.with_capacity<u8>(data_len)
+    let i: u64 = 0u64
+    while i < payload.len() {
+        data.push(payload[i])
+        i += 1u64
+    }
+    while i < data_len {
+        data.push(0u8)
+        i += 1u64
+    }
+    OwnedExtension {
+        ecode,
+        padded_esize: esize_u64.to_i32(),
+        data,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Canonical Header Serializers (`348`B NIfTI-1 and `540`B NIfTI-2)
+// ---------------------------------------------------------------------------
+
+/// Serialize a `Nifti1Header` as an exact 348-byte sequence in `h.endianness`.
+pub fn serialize_nifti1_header(h: Nifti1Header, mut out: std.bytes.Bytes) {
+    let e: Endianness = h.endianness
+    push_i32_endian(mut out, NIFTI1_SIZEOF_HDR, e)
+    out.push_bytes(h.data_type)
+    out.push_bytes(h.db_name)
+    push_i32_endian(mut out, h.extents, e)
+    push_i16_endian(mut out, h.session_error, e)
+    out.push_byte(h.regular)
+    out.push_byte(h.dim_info)
+    let i: u64 = 0u64
+    while i < 8u64 {
+        push_i16_endian(mut out, h.dim[i], e)
+        i += 1u64
+    }
+    push_f32_endian(mut out, h.intent_p1, e)
+    push_f32_endian(mut out, h.intent_p2, e)
+    push_f32_endian(mut out, h.intent_p3, e)
+    push_i16_endian(mut out, h.intent_code, e)
+    push_i16_endian(mut out, h.datatype, e)
+    push_i16_endian(mut out, h.bitpix, e)
+    push_i16_endian(mut out, h.slice_start, e)
+    i = 0u64
+    while i < 8u64 {
+        push_f32_endian(mut out, h.pixdim[i], e)
+        i += 1u64
+    }
+    push_f32_endian(mut out, h.vox_offset, e)
+    push_f32_endian(mut out, h.scl_slope, e)
+    push_f32_endian(mut out, h.scl_inter, e)
+    push_i16_endian(mut out, h.slice_end, e)
+    out.push_byte(h.slice_code)
+    out.push_byte(h.xyzt_units)
+    push_f32_endian(mut out, h.cal_max, e)
+    push_f32_endian(mut out, h.cal_min, e)
+    push_f32_endian(mut out, h.slice_duration, e)
+    push_f32_endian(mut out, h.toffset, e)
+    push_i32_endian(mut out, h.glmax, e)
+    push_i32_endian(mut out, h.glmin, e)
+    out.push_bytes(h.descrip)
+    out.push_bytes(h.aux_file)
+    push_i16_endian(mut out, h.qform_code, e)
+    push_i16_endian(mut out, h.sform_code, e)
+    push_f32_endian(mut out, h.quatern_b, e)
+    push_f32_endian(mut out, h.quatern_c, e)
+    push_f32_endian(mut out, h.quatern_d, e)
+    push_f32_endian(mut out, h.qoffset_x, e)
+    push_f32_endian(mut out, h.qoffset_y, e)
+    push_f32_endian(mut out, h.qoffset_z, e)
+    i = 0u64
+    while i < 4u64 {
+        push_f32_endian(mut out, h.srow_x[i], e)
+        i += 1u64
+    }
+    i = 0u64
+    while i < 4u64 {
+        push_f32_endian(mut out, h.srow_y[i], e)
+        i += 1u64
+    }
+    i = 0u64
+    while i < 4u64 {
+        push_f32_endian(mut out, h.srow_z[i], e)
+        i += 1u64
+    }
+    out.push_bytes(h.intent_name)
+    out.push_bytes(h.magic)
+}
+
+/// Serialize a `Nifti2Header` as an exact 540-byte sequence in `h.endianness`.
+pub fn serialize_nifti2_header(h: Nifti2Header, mut out: std.bytes.Bytes) {
+    let e: Endianness = h.endianness
+    push_i32_endian(mut out, NIFTI2_SIZEOF_HDR, e)
+    out.push_bytes(h.magic)
+    push_i16_endian(mut out, h.datatype, e)
+    push_i16_endian(mut out, h.bitpix, e)
+    let i: u64 = 0u64
+    while i < 8u64 {
+        push_i64_endian(mut out, h.dim[i], e)
+        i += 1u64
+    }
+    push_f64_endian(mut out, h.intent_p1, e)
+    push_f64_endian(mut out, h.intent_p2, e)
+    push_f64_endian(mut out, h.intent_p3, e)
+    i = 0u64
+    while i < 8u64 {
+        push_f64_endian(mut out, h.pixdim[i], e)
+        i += 1u64
+    }
+    push_i64_endian(mut out, h.vox_offset, e)
+    push_f64_endian(mut out, h.scl_slope, e)
+    push_f64_endian(mut out, h.scl_inter, e)
+    push_f64_endian(mut out, h.cal_max, e)
+    push_f64_endian(mut out, h.cal_min, e)
+    push_f64_endian(mut out, h.slice_duration, e)
+    push_f64_endian(mut out, h.toffset, e)
+    push_i64_endian(mut out, h.slice_start, e)
+    push_i64_endian(mut out, h.slice_end, e)
+    out.push_bytes(h.descrip)
+    out.push_bytes(h.aux_file)
+    push_i32_endian(mut out, h.qform_code, e)
+    push_i32_endian(mut out, h.sform_code, e)
+    push_f64_endian(mut out, h.quatern_b, e)
+    push_f64_endian(mut out, h.quatern_c, e)
+    push_f64_endian(mut out, h.quatern_d, e)
+    push_f64_endian(mut out, h.qoffset_x, e)
+    push_f64_endian(mut out, h.qoffset_y, e)
+    push_f64_endian(mut out, h.qoffset_z, e)
+    i = 0u64
+    while i < 4u64 {
+        push_f64_endian(mut out, h.srow_x[i], e)
+        i += 1u64
+    }
+    i = 0u64
+    while i < 4u64 {
+        push_f64_endian(mut out, h.srow_y[i], e)
+        i += 1u64
+    }
+    i = 0u64
+    while i < 4u64 {
+        push_f64_endian(mut out, h.srow_z[i], e)
+        i += 1u64
+    }
+    push_i32_endian(mut out, h.slice_code, e)
+    push_i32_endian(mut out, h.xyzt_units, e)
+    push_i32_endian(mut out, h.intent_code, e)
+    out.push_bytes(h.intent_name)
+    out.push_byte(h.dim_info)
+    out.push_bytes(h.unused_str)
+}
+
+priv fn total_ext_bytes(exts: [OwnedExtension]) -> u64 fails { NiftiError } {
+    let sum: u64 = 0u64
+    let i: u64 = 0u64
+    while i < exts.len() {
+        sum = checked_add_u64(sum, exts[i].padded_esize.to_u64())?
+        i += 1u64
+    }
+    sum
+}
+
+priv fn write_extender_and_extensions(
+    exts: [OwnedExtension],
+    endian: Endianness,
+    mut out: std.bytes.Bytes,
+) {
+    if exts.len() == 0u64 {
+        out.push_byte(0u8)
+        out.push_byte(0u8)
+        out.push_byte(0u8)
+        out.push_byte(0u8)
+        return
+    }
+    out.push_byte(1u8)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    let i: u64 = 0u64
+    while i < exts.len() {
+        push_i32_endian(mut out, exts[i].padded_esize, endian)
+        push_i32_endian(mut out, exts[i].ecode, endian)
+        out.push_bytes(exts[i].data.view_of())
+        i += 1u64
+    }
+}
+
+priv fn maybe_gzip_finish(move b: std.bytes.Bytes, compress_gzip: bool) -> Vec<u8> {
+    if compress_gzip {
+        std.compress.gzip.compress(b.view_of())
+    } else {
+        std.bytes.Bytes.into_vec(move b)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Canonical NIfTI-1 Writer (`Nifti1Writer`)
+// ---------------------------------------------------------------------------
+
+/// Canonical NIfTI-1 `.nii` / `.nii.gz` writer supporting LE & BE byte order,
+/// TLV extensions, and typed or raw voxel payloads.
+pub struct Nifti1Writer {
+    pub header: Nifti1Header,
+    pub extensions: Vec<OwnedExtension>,
+    pub compress_gzip: bool,
+}
+
+/// Create a new `Nifti1Writer` initialized with `header`.
+pub fn Nifti1Writer.new(header: Nifti1Header) -> Nifti1Writer {
+    Nifti1Writer {
+        header,
+        extensions: Vec.new<OwnedExtension>(),
+        compress_gzip: false,
+    }
+}
+
+/// Configure target byte order (`Little` or `Big`).
+pub fn Nifti1Writer.set_endianness(mut w: Nifti1Writer, endian: Endianness) {
+    w.header.endianness = endian
+}
+
+/// Enable or disable `.nii.gz` RFC 1952 gzip compression on output.
+pub fn Nifti1Writer.set_gzip(mut w: Nifti1Writer, enabled: bool) {
+    w.compress_gzip = enabled
+}
+
+/// Append a TLV extension (`ecode`, `payload`), automatically zero-padded to a 16-byte multiple.
+pub fn Nifti1Writer.add_extension(mut w: Nifti1Writer, ecode: i32, payload: [u8]) fails { NiftiError } {
+    let ext: OwnedExtension = OwnedExtension.new(ecode, payload)?
+    w.extensions.push(move ext)
+}
+
+/// Write a complete single-file NIfTI-1 `.nii` (or `.nii.gz`) from raw pre-encoded voxel bytes.
+pub fn Nifti1Writer.write_raw_volume(w: Nifti1Writer, voxel_bytes: [u8]) -> Vec<u8> fails { NiftiError } {
+    let h: Nifti1Header = w.header
+    h.sizeof_hdr = NIFTI1_SIZEOF_HDR
+    h.magic = [0x6eu8, 0x2bu8, 0x31u8, 0x00u8]
+    let dt: NiftiType = h.data_type()?
+    h.bitpix = dt.bitpix()
+    let expected_bytes: u64 = h.volume_byte_len()?
+    if voxel_bytes.len() != expected_bytes {
+        fail .InvalidWriterInput
+    }
+    let ext_len: u64 = total_ext_bytes(w.extensions.view_of())?
+    let vox_off: u64 = checked_add_u64(NIFTI1_MIN_VOX_OFFSET, ext_len)?
+    h.vox_offset = vox_off.to_f32()
+
+    let total_len: u64 = checked_add_u64(vox_off, expected_bytes)?
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total_len)
+    serialize_nifti1_header(h, mut out)
+    write_extender_and_extensions(w.extensions.view_of(), h.endianness, mut out)
+    out.push_bytes(voxel_bytes)
+    maybe_gzip_finish(move out, w.compress_gzip)
+}
+
+/// Write a `Uint8` NIfTI-1 volume.
+pub fn Nifti1Writer.write_u8(mut w: Nifti1Writer, values: [u8]) -> Vec<u8> fails { NiftiError } {
+    w.header.datatype = 2i16
+    w.header.bitpix = 8i16
+    w.write_raw_volume(values)?
+}
+
+/// Write an `Int8` NIfTI-1 volume.
+pub fn Nifti1Writer.write_i8(mut w: Nifti1Writer, values: [i8]) -> Vec<u8> fails { NiftiError } {
+    w.header.datatype = 256i16
+    w.header.bitpix = 8i16
+    let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(values.len())
+    let i: u64 = 0u64
+    while i < values.len() {
+        raw.push_byte(values[i].to_u8())
+        i += 1u64
+    }
+    w.write_raw_volume(raw.view_of())?
+}
+
+/// Write a `Uint16` NIfTI-1 volume in `w.header.endianness`.
+pub fn Nifti1Writer.write_u16(mut w: Nifti1Writer, values: [u16]) -> Vec<u8> fails { NiftiError } {
+    w.header.datatype = 512i16
+    w.header.bitpix = 16i16
+    let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(values.len() * 2u64)
+    let i: u64 = 0u64
+    while i < values.len() {
+        push_u16_endian(mut raw, values[i], w.header.endianness)
+        i += 1u64
+    }
+    w.write_raw_volume(raw.view_of())?
+}
+
+/// Write an `Int16` NIfTI-1 volume in `w.header.endianness`.
+pub fn Nifti1Writer.write_i16(mut w: Nifti1Writer, values: [i16]) -> Vec<u8> fails { NiftiError } {
+    w.header.datatype = 4i16
+    w.header.bitpix = 16i16
+    let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(values.len() * 2u64)
+    let i: u64 = 0u64
+    while i < values.len() {
+        push_i16_endian(mut raw, values[i], w.header.endianness)
+        i += 1u64
+    }
+    w.write_raw_volume(raw.view_of())?
+}
+
+/// Write a `Uint32` NIfTI-1 volume in `w.header.endianness`.
+pub fn Nifti1Writer.write_u32(mut w: Nifti1Writer, values: [u32]) -> Vec<u8> fails { NiftiError } {
+    w.header.datatype = 768i16
+    w.header.bitpix = 32i16
+    let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(values.len() * 4u64)
+    let i: u64 = 0u64
+    while i < values.len() {
+        push_u32_endian(mut raw, values[i], w.header.endianness)
+        i += 1u64
+    }
+    w.write_raw_volume(raw.view_of())?
+}
+
+/// Write an `Int32` NIfTI-1 volume in `w.header.endianness`.
+pub fn Nifti1Writer.write_i32(mut w: Nifti1Writer, values: [i32]) -> Vec<u8> fails { NiftiError } {
+    w.header.datatype = 8i16
+    w.header.bitpix = 32i16
+    let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(values.len() * 4u64)
+    let i: u64 = 0u64
+    while i < values.len() {
+        push_i32_endian(mut raw, values[i], w.header.endianness)
+        i += 1u64
+    }
+    w.write_raw_volume(raw.view_of())?
+}
+
+/// Write a `Uint64` NIfTI-1 volume in `w.header.endianness`.
+pub fn Nifti1Writer.write_u64(mut w: Nifti1Writer, values: [u64]) -> Vec<u8> fails { NiftiError } {
+    w.header.datatype = 1280i16
+    w.header.bitpix = 64i16
+    let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(values.len() * 8u64)
+    let i: u64 = 0u64
+    while i < values.len() {
+        push_u64_endian(mut raw, values[i], w.header.endianness)
+        i += 1u64
+    }
+    w.write_raw_volume(raw.view_of())?
+}
+
+/// Write an `Int64` NIfTI-1 volume in `w.header.endianness`.
+pub fn Nifti1Writer.write_i64(mut w: Nifti1Writer, values: [i64]) -> Vec<u8> fails { NiftiError } {
+    w.header.datatype = 1024i16
+    w.header.bitpix = 64i16
+    let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(values.len() * 8u64)
+    let i: u64 = 0u64
+    while i < values.len() {
+        push_i64_endian(mut raw, values[i], w.header.endianness)
+        i += 1u64
+    }
+    w.write_raw_volume(raw.view_of())?
+}
+
+/// Write a `Float32` NIfTI-1 volume in `w.header.endianness`.
+pub fn Nifti1Writer.write_f32(mut w: Nifti1Writer, values: [f32]) -> Vec<u8> fails { NiftiError } {
+    w.header.datatype = 16i16
+    w.header.bitpix = 32i16
+    let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(values.len() * 4u64)
+    let i: u64 = 0u64
+    while i < values.len() {
+        push_f32_endian(mut raw, values[i], w.header.endianness)
+        i += 1u64
+    }
+    w.write_raw_volume(raw.view_of())?
+}
+
+/// Write a `Float64` NIfTI-1 volume in `w.header.endianness`.
+pub fn Nifti1Writer.write_f64(mut w: Nifti1Writer, values: [f64]) -> Vec<u8> fails { NiftiError } {
+    w.header.datatype = 64i16
+    w.header.bitpix = 64i16
+    let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(values.len() * 8u64)
+    let i: u64 = 0u64
+    while i < values.len() {
+        push_f64_endian(mut raw, values[i], w.header.endianness)
+        i += 1u64
+    }
+    w.write_raw_volume(raw.view_of())?
+}
+
+/// Write an `Rgb24` NIfTI-1 volume.
+pub fn Nifti1Writer.write_rgb24(mut w: Nifti1Writer, values: [Rgb24]) -> Vec<u8> fails { NiftiError } {
+    w.header.datatype = 128i16
+    w.header.bitpix = 24i16
+    let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(values.len() * 3u64)
+    let i: u64 = 0u64
+    while i < values.len() {
+        raw.push_byte(values[i].r)
+        raw.push_byte(values[i].g)
+        raw.push_byte(values[i].b)
+        i += 1u64
+    }
+    w.write_raw_volume(raw.view_of())?
+}
+
+/// Write an `Rgba32` NIfTI-1 volume.
+pub fn Nifti1Writer.write_rgba32(mut w: Nifti1Writer, values: [Rgba32]) -> Vec<u8> fails { NiftiError } {
+    w.header.datatype = 2304i16
+    w.header.bitpix = 32i16
+    let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(values.len() * 4u64)
+    let i: u64 = 0u64
+    while i < values.len() {
+        raw.push_byte(values[i].r)
+        raw.push_byte(values[i].g)
+        raw.push_byte(values[i].b)
+        raw.push_byte(values[i].a)
+        i += 1u64
+    }
+    w.write_raw_volume(raw.view_of())?
+}
+
+/// Write a `Complex64` NIfTI-1 volume in `w.header.endianness`.
+pub fn Nifti1Writer.write_complex64(mut w: Nifti1Writer, values: [Complex64]) -> Vec<u8> fails { NiftiError } {
+    w.header.datatype = 32i16
+    w.header.bitpix = 64i16
+    let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(values.len() * 8u64)
+    let i: u64 = 0u64
+    while i < values.len() {
+        push_f32_endian(mut raw, values[i].re, w.header.endianness)
+        push_f32_endian(mut raw, values[i].im, w.header.endianness)
+        i += 1u64
+    }
+    w.write_raw_volume(raw.view_of())?
+}
+
+/// Write a `Complex128` NIfTI-1 volume in `w.header.endianness`.
+pub fn Nifti1Writer.write_complex128(mut w: Nifti1Writer, values: [Complex128]) -> Vec<u8> fails { NiftiError } {
+    w.header.datatype = 1792i16
+    w.header.bitpix = 128i16
+    let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(values.len() * 16u64)
+    let i: u64 = 0u64
+    while i < values.len() {
+        push_f64_endian(mut raw, values[i].re, w.header.endianness)
+        push_f64_endian(mut raw, values[i].im, w.header.endianness)
+        i += 1u64
+    }
+    w.write_raw_volume(raw.view_of())?
+}
+
+// ---------------------------------------------------------------------------
+// Canonical NIfTI-2 Writer (`Nifti2Writer`)
+// ---------------------------------------------------------------------------
+
+/// Canonical NIfTI-2 `.nii` / `.nii.gz` writer supporting LE & BE byte order,
+/// 64-bit dimensions, TLV extensions, and typed or raw voxel payloads.
+pub struct Nifti2Writer {
+    pub header: Nifti2Header,
+    pub extensions: Vec<OwnedExtension>,
+    pub compress_gzip: bool,
+}
+
+/// Create a new `Nifti2Writer` initialized with `header`.
+pub fn Nifti2Writer.new(header: Nifti2Header) -> Nifti2Writer {
+    Nifti2Writer {
+        header,
+        extensions: Vec.new<OwnedExtension>(),
+        compress_gzip: false,
+    }
+}
+
+/// Configure target byte order (`Little` or `Big`).
+pub fn Nifti2Writer.set_endianness(mut w: Nifti2Writer, endian: Endianness) {
+    w.header.endianness = endian
+}
+
+/// Enable or disable `.nii.gz` RFC 1952 gzip compression on output.
+pub fn Nifti2Writer.set_gzip(mut w: Nifti2Writer, enabled: bool) {
+    w.compress_gzip = enabled
+}
+
+/// Append a TLV extension (`ecode`, `payload`), automatically zero-padded to a 16-byte multiple.
+pub fn Nifti2Writer.add_extension(mut w: Nifti2Writer, ecode: i32, payload: [u8]) fails { NiftiError } {
+    let ext: OwnedExtension = OwnedExtension.new(ecode, payload)?
+    w.extensions.push(move ext)
+}
+
+/// Write a complete single-file NIfTI-2 `.nii` (or `.nii.gz`) from raw pre-encoded voxel bytes.
+pub fn Nifti2Writer.write_raw_volume(w: Nifti2Writer, voxel_bytes: [u8]) -> Vec<u8> fails { NiftiError } {
+    let h: Nifti2Header = w.header
+    h.sizeof_hdr = NIFTI2_SIZEOF_HDR
+    h.magic = [0x6eu8, 0x2bu8, 0x32u8, 0x00u8, 0x0du8, 0x0au8, 0x1au8, 0x0au8]
+    let dt: NiftiType = h.data_type()?
+    h.bitpix = dt.bitpix()
+    let expected_bytes: u64 = h.volume_byte_len()?
+    if voxel_bytes.len() != expected_bytes {
+        fail .InvalidWriterInput
+    }
+    let ext_len: u64 = total_ext_bytes(w.extensions.view_of())?
+    let vox_off: u64 = checked_add_u64(NIFTI2_MIN_VOX_OFFSET, ext_len)?
+    h.vox_offset = vox_off.to_i64()
+
+    let total_len: u64 = checked_add_u64(vox_off, expected_bytes)?
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total_len)
+    serialize_nifti2_header(h, mut out)
+    write_extender_and_extensions(w.extensions.view_of(), h.endianness, mut out)
+    out.push_bytes(voxel_bytes)
+    maybe_gzip_finish(move out, w.compress_gzip)
+}
+
+/// Write a `Uint8` NIfTI-2 volume.
+pub fn Nifti2Writer.write_u8(mut w: Nifti2Writer, values: [u8]) -> Vec<u8> fails { NiftiError } {
+    w.header.datatype = 2i16
+    w.header.bitpix = 8i16
+    w.write_raw_volume(values)?
+}
+
+/// Write an `Int8` NIfTI-2 volume.
+pub fn Nifti2Writer.write_i8(mut w: Nifti2Writer, values: [i8]) -> Vec<u8> fails { NiftiError } {
+    w.header.datatype = 256i16
+    w.header.bitpix = 8i16
+    let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(values.len())
+    let i: u64 = 0u64
+    while i < values.len() {
+        raw.push_byte(values[i].to_u8())
+        i += 1u64
+    }
+    w.write_raw_volume(raw.view_of())?
+}
+
+/// Write a `Uint16` NIfTI-2 volume in `w.header.endianness`.
+pub fn Nifti2Writer.write_u16(mut w: Nifti2Writer, values: [u16]) -> Vec<u8> fails { NiftiError } {
+    w.header.datatype = 512i16
+    w.header.bitpix = 16i16
+    let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(values.len() * 2u64)
+    let i: u64 = 0u64
+    while i < values.len() {
+        push_u16_endian(mut raw, values[i], w.header.endianness)
+        i += 1u64
+    }
+    w.write_raw_volume(raw.view_of())?
+}
+
+/// Write an `Int16` NIfTI-2 volume in `w.header.endianness`.
+pub fn Nifti2Writer.write_i16(mut w: Nifti2Writer, values: [i16]) -> Vec<u8> fails { NiftiError } {
+    w.header.datatype = 4i16
+    w.header.bitpix = 16i16
+    let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(values.len() * 2u64)
+    let i: u64 = 0u64
+    while i < values.len() {
+        push_i16_endian(mut raw, values[i], w.header.endianness)
+        i += 1u64
+    }
+    w.write_raw_volume(raw.view_of())?
+}
+
+/// Write a `Uint32` NIfTI-2 volume in `w.header.endianness`.
+pub fn Nifti2Writer.write_u32(mut w: Nifti2Writer, values: [u32]) -> Vec<u8> fails { NiftiError } {
+    w.header.datatype = 768i16
+    w.header.bitpix = 32i16
+    let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(values.len() * 4u64)
+    let i: u64 = 0u64
+    while i < values.len() {
+        push_u32_endian(mut raw, values[i], w.header.endianness)
+        i += 1u64
+    }
+    w.write_raw_volume(raw.view_of())?
+}
+
+/// Write an `Int32` NIfTI-2 volume in `w.header.endianness`.
+pub fn Nifti2Writer.write_i32(mut w: Nifti2Writer, values: [i32]) -> Vec<u8> fails { NiftiError } {
+    w.header.datatype = 8i16
+    w.header.bitpix = 32i16
+    let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(values.len() * 4u64)
+    let i: u64 = 0u64
+    while i < values.len() {
+        push_i32_endian(mut raw, values[i], w.header.endianness)
+        i += 1u64
+    }
+    w.write_raw_volume(raw.view_of())?
+}
+
+/// Write a `Uint64` NIfTI-2 volume in `w.header.endianness`.
+pub fn Nifti2Writer.write_u64(mut w: Nifti2Writer, values: [u64]) -> Vec<u8> fails { NiftiError } {
+    w.header.datatype = 1280i16
+    w.header.bitpix = 64i16
+    let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(values.len() * 8u64)
+    let i: u64 = 0u64
+    while i < values.len() {
+        push_u64_endian(mut raw, values[i], w.header.endianness)
+        i += 1u64
+    }
+    w.write_raw_volume(raw.view_of())?
+}
+
+/// Write an `Int64` NIfTI-2 volume in `w.header.endianness`.
+pub fn Nifti2Writer.write_i64(mut w: Nifti2Writer, values: [i64]) -> Vec<u8> fails { NiftiError } {
+    w.header.datatype = 1024i16
+    w.header.bitpix = 64i16
+    let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(values.len() * 8u64)
+    let i: u64 = 0u64
+    while i < values.len() {
+        push_i64_endian(mut raw, values[i], w.header.endianness)
+        i += 1u64
+    }
+    w.write_raw_volume(raw.view_of())?
+}
+
+/// Write a `Float32` NIfTI-2 volume in `w.header.endianness`.
+pub fn Nifti2Writer.write_f32(mut w: Nifti2Writer, values: [f32]) -> Vec<u8> fails { NiftiError } {
+    w.header.datatype = 16i16
+    w.header.bitpix = 32i16
+    let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(values.len() * 4u64)
+    let i: u64 = 0u64
+    while i < values.len() {
+        push_f32_endian(mut raw, values[i], w.header.endianness)
+        i += 1u64
+    }
+    w.write_raw_volume(raw.view_of())?
+}
+
+/// Write a `Float64` NIfTI-2 volume in `w.header.endianness`.
+pub fn Nifti2Writer.write_f64(mut w: Nifti2Writer, values: [f64]) -> Vec<u8> fails { NiftiError } {
+    w.header.datatype = 64i16
+    w.header.bitpix = 64i16
+    let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(values.len() * 8u64)
+    let i: u64 = 0u64
+    while i < values.len() {
+        push_f64_endian(mut raw, values[i], w.header.endianness)
+        i += 1u64
+    }
+    w.write_raw_volume(raw.view_of())?
+}
+
+/// Write an `Rgb24` NIfTI-2 volume.
+pub fn Nifti2Writer.write_rgb24(mut w: Nifti2Writer, values: [Rgb24]) -> Vec<u8> fails { NiftiError } {
+    w.header.datatype = 128i16
+    w.header.bitpix = 24i16
+    let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(values.len() * 3u64)
+    let i: u64 = 0u64
+    while i < values.len() {
+        raw.push_byte(values[i].r)
+        raw.push_byte(values[i].g)
+        raw.push_byte(values[i].b)
+        i += 1u64
+    }
+    w.write_raw_volume(raw.view_of())?
+}
+
+/// Write an `Rgba32` NIfTI-2 volume.
+pub fn Nifti2Writer.write_rgba32(mut w: Nifti2Writer, values: [Rgba32]) -> Vec<u8> fails { NiftiError } {
+    w.header.datatype = 2304i16
+    w.header.bitpix = 32i16
+    let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(values.len() * 4u64)
+    let i: u64 = 0u64
+    while i < values.len() {
+        raw.push_byte(values[i].r)
+        raw.push_byte(values[i].g)
+        raw.push_byte(values[i].b)
+        raw.push_byte(values[i].a)
+        i += 1u64
+    }
+    w.write_raw_volume(raw.view_of())?
+}
+
+/// Write a `Complex64` NIfTI-2 volume in `w.header.endianness`.
+pub fn Nifti2Writer.write_complex64(mut w: Nifti2Writer, values: [Complex64]) -> Vec<u8> fails { NiftiError } {
+    w.header.datatype = 32i16
+    w.header.bitpix = 64i16
+    let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(values.len() * 8u64)
+    let i: u64 = 0u64
+    while i < values.len() {
+        push_f32_endian(mut raw, values[i].re, w.header.endianness)
+        push_f32_endian(mut raw, values[i].im, w.header.endianness)
+        i += 1u64
+    }
+    w.write_raw_volume(raw.view_of())?
+}
+
+/// Write a `Complex128` NIfTI-2 volume in `w.header.endianness`.
+pub fn Nifti2Writer.write_complex128(mut w: Nifti2Writer, values: [Complex128]) -> Vec<u8> fails { NiftiError } {
+    w.header.datatype = 1792i16
+    w.header.bitpix = 128i16
+    let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(values.len() * 16u64)
+    let i: u64 = 0u64
+    while i < values.len() {
+        push_f64_endian(mut raw, values[i].re, w.header.endianness)
+        push_f64_endian(mut raw, values[i].im, w.header.endianness)
+        i += 1u64
+    }
+    w.write_raw_volume(raw.view_of())?
+}

@@ -1,0 +1,345 @@
+/// Spatial coordinate transformations for NIH NIfTI-1 & NIfTI-2 neuroimaging
+/// volumes: Method 2 `qform` quaternion-to-4x4 affine (`qform_to_mat4`),
+/// Method 3 `sform` 4x4 affine (`sform_to_mat4`), Method 1 fallback (`base_affine`),
+/// matrix multiplication, and `voxel_to_world(i, j, k)` mapping.
+namespace nifti_neuro
+
+const QUATERNION_EPS: f64 = -1.0e-5f64
+
+// ---------------------------------------------------------------------------
+// 3D Vector & 4x4 Row-Major Affine Matrix (Zero-Alloc @derive(Copy))
+// ---------------------------------------------------------------------------
+
+/// 3D anatomical world coordinate `(x, y, z)` in RAS+ space (typically mm).
+@derive(Copy, Eq, Show)
+pub struct Vec3 {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+}
+
+/// 4x4 affine transformation matrix stored in row-major order (`m[row * 4 + col]`).
+@derive(Copy, Eq, Show)
+pub struct Mat4 {
+    pub m: [f64; 16],
+}
+
+/// 4x4 identity matrix.
+pub fn Mat4.identity() -> Mat4 {
+    Mat4 {
+        m: [
+            1.0f64, 0.0f64, 0.0f64, 0.0f64,
+            0.0f64, 1.0f64, 0.0f64, 0.0f64,
+            0.0f64, 0.0f64, 1.0f64, 0.0f64,
+            0.0f64, 0.0f64, 0.0f64, 1.0f64,
+        ],
+    }
+}
+
+/// Read entry `(row, col)` (`0 <= row < 4`, `0 <= col < 4`).
+@inline(always)
+pub fn Mat4.get(mat: Mat4, row: u64, col: u64) -> f64 fails { NiftiError } {
+    if row >= 4u64 {
+        fail .IndexOutOfBounds { index: row, limit: 4u64 }
+    }
+    if col >= 4u64 {
+        fail .IndexOutOfBounds { index: col, limit: 4u64 }
+    }
+    mat.m[row * 4u64 + col]
+}
+
+/// Transform voxel index `(i, j, k)` into world coordinates `M * [i, j, k, 1]^T`.
+@inline(always)
+pub fn Mat4.voxel_to_world(mat: Mat4, i: f64, j: f64, k: f64) -> Vec3 {
+    let x: f64 = mat.m[0u64] * i + mat.m[1u64] * j + mat.m[2u64] * k + mat.m[3u64]
+    let y: f64 = mat.m[4u64] * i + mat.m[5u64] * j + mat.m[6u64] * k + mat.m[7u64]
+    let z: f64 = mat.m[8u64] * i + mat.m[9u64] * j + mat.m[10u64] * k + mat.m[11u64]
+    Vec3 { x, y, z }
+}
+
+/// Matrix product `a * b`.
+pub fn Mat4.mul(a: Mat4, b: Mat4) -> Mat4 {
+    let out: [f64; 16] = [0.0f64; 16]
+    let r: u64 = 0u64
+    while r < 4u64 {
+        let c: u64 = 0u64
+        while c < 4u64 {
+            let sum: f64 = a.m[r * 4u64 + 0u64] * b.m[0u64 * 4u64 + c]
+                + a.m[r * 4u64 + 1u64] * b.m[1u64 * 4u64 + c]
+                + a.m[r * 4u64 + 2u64] * b.m[2u64 * 4u64 + c]
+                + a.m[r * 4u64 + 3u64] * b.m[3u64 * 4u64 + c]
+            out[r * 4u64 + c] = sum
+            c += 1u64
+        }
+        r += 1u64
+    }
+    Mat4 { m: out }
+}
+
+/// Determinant of the upper-left 3x3 linear submatrix.
+pub fn Mat4.det3(mat: Mat4) -> f64 {
+    let a: f64 = mat.m[0u64]
+    let b: f64 = mat.m[1u64]
+    let c: f64 = mat.m[2u64]
+    let d: f64 = mat.m[4u64]
+    let e: f64 = mat.m[5u64]
+    let f: f64 = mat.m[6u64]
+    let g: f64 = mat.m[8u64]
+    let h: f64 = mat.m[9u64]
+    let k: f64 = mat.m[10u64]
+    a * (e * k - f * h) - b * (d * k - f * g) + c * (d * h - e * g)
+}
+
+// ---------------------------------------------------------------------------
+// NIH NIfTI Method 2 (`qform`), Method 3 (`sform`), Method 1 (`base_affine`)
+// ---------------------------------------------------------------------------
+
+/// Official NIH NIfTI Method 2 (`qform`) quaternion + zoom + `qfac` -> 4x4 affine matrix.
+///
+/// Computes `a = sqrt(max(0, 1 - b^2 - c^2 - d^2))`, `qfac = if pixdim_0 < 0.0 { -1.0 } else { 1.0 }`,
+/// builds the orthogonal 3x3 rotation matrix `R(a, b, c, d)`, scales columns by
+/// `(pixdim_1, pixdim_2, pixdim_3 * qfac)`, and places `(qoffset_x, qoffset_y, qoffset_z)` in column 3.
+pub fn qform_to_mat4(
+    quatern_b: f64,
+    quatern_c: f64,
+    quatern_d: f64,
+    qoffset_x: f64,
+    qoffset_y: f64,
+    qoffset_z: f64,
+    pixdim_0: f64,
+    pixdim_1: f64,
+    pixdim_2: f64,
+    pixdim_3: f64,
+) -> Mat4 fails { NiftiError } {
+    if !is_finite_f64(quatern_b)
+        || !is_finite_f64(quatern_c)
+        || !is_finite_f64(quatern_d)
+        || !is_finite_f64(qoffset_x)
+        || !is_finite_f64(qoffset_y)
+        || !is_finite_f64(qoffset_z)
+        || !is_finite_f64(pixdim_1)
+        || !is_finite_f64(pixdim_2)
+        || !is_finite_f64(pixdim_3)
+    {
+        fail .InvalidQform { reason: 1u8 }
+    }
+    if pixdim_1 < 0.0f64 || pixdim_2 < 0.0f64 || pixdim_3 < 0.0f64 {
+        fail .InvalidQform { reason: 2u8 }
+    }
+
+    let b: f64 = quatern_b
+    let c: f64 = quatern_c
+    let d: f64 = quatern_d
+    let norm_bcd_sq: f64 = b * b + c * c + d * d
+    let a_sq: f64 = 1.0f64 - norm_bcd_sq
+    let a: f64 = 0.0f64
+    if a_sq < QUATERNION_EPS {
+        fail .InvalidQform { reason: 3u8 }
+    }
+    if a_sq <= 0.0f64 {
+        // Tiny rounding overshoot past unit sphere: clamp a = 0 and renormalize (b, c, d).
+        let inv_n: f64 = 1.0f64 / norm_bcd_sq.sqrt()
+        b = b * inv_n
+        c = c * inv_n
+        d = d * inv_n
+        a = 0.0f64
+    } else {
+        a = a_sq.sqrt()
+    }
+
+    let qfac: f64 = if pixdim_0 < 0.0f64 { -1.0f64 } else { 1.0f64 }
+    let dx: f64 = pixdim_1
+    let dy: f64 = pixdim_2
+    let dz: f64 = pixdim_3 * qfac
+
+    let r00: f64 = a * a + b * b - c * c - d * d
+    let r01: f64 = 2.0f64 * (b * c - a * d)
+    let r02: f64 = 2.0f64 * (b * d + a * c)
+
+    let r10: f64 = 2.0f64 * (b * c + a * d)
+    let r11: f64 = a * a + c * c - b * b - d * d
+    let r12: f64 = 2.0f64 * (c * d - a * b)
+
+    let r20: f64 = 2.0f64 * (b * d - a * c)
+    let r21: f64 = 2.0f64 * (c * d + a * b)
+    let r22: f64 = a * a + d * d - b * b - c * c
+
+    Mat4 {
+        m: [
+            r00 * dx, r01 * dy, r02 * dz, qoffset_x,
+            r10 * dx, r11 * dy, r12 * dz, qoffset_y,
+            r20 * dx, r21 * dy, r22 * dz, qoffset_z,
+            0.0f64,   0.0f64,   0.0f64,   1.0f64,
+        ],
+    }
+}
+
+/// Official NIH NIfTI Method 3 (`sform`) 4x4 affine matrix directly from `srow_x/y/z`.
+@inline(always)
+pub fn sform_to_mat4(srow_x: [f64; 4], srow_y: [f64; 4], srow_z: [f64; 4]) -> Mat4 {
+    Mat4 {
+        m: [
+            srow_x[0u64], srow_x[1u64], srow_x[2u64], srow_x[3u64],
+            srow_y[0u64], srow_y[1u64], srow_y[2u64], srow_y[3u64],
+            srow_z[0u64], srow_z[1u64], srow_z[2u64], srow_z[3u64],
+            0.0f64,       0.0f64,       0.0f64,       1.0f64,
+        ],
+    }
+}
+
+/// NIfTI Method 1 fallback affine matrix implied by shape and voxel zooms
+/// (centered origin with X-flipped LAS->RAS sign convention, matching NiBabel & `nifti-rs`).
+pub fn base_affine(
+    dim1: u64,
+    dim2: u64,
+    dim3: u64,
+    pixdim1: f64,
+    pixdim2: f64,
+    pixdim3: f64,
+) -> Mat4 {
+    let ox: f64 = (dim1.to_f64() - 1.0f64) / 2.0f64
+    let oy: f64 = (dim2.to_f64() - 1.0f64) / 2.0f64
+    let oz: f64 = (dim3.to_f64() - 1.0f64) / 2.0f64
+    let sx: f64 = -pixdim1
+    let sy: f64 = pixdim2
+    let sz: f64 = pixdim3
+    Mat4 {
+        m: [
+            sx,     0.0f64, 0.0f64, -ox * sx,
+            0.0f64, sy,     0.0f64, -oy * sy,
+            0.0f64, 0.0f64, sz,     -oz * sz,
+            0.0f64, 0.0f64, 0.0f64, 1.0f64,
+        ],
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Convenience Methods on `NiftiMeta`, `Nifti1Header`, and `Nifti2Header`
+// ---------------------------------------------------------------------------
+
+/// Compute the Method 2 (`qform`) 4x4 affine matrix for `meta`.
+pub fn NiftiMeta.qform_mat4(meta: NiftiMeta) -> Mat4 fails { NiftiError } {
+    qform_to_mat4(
+        meta.quatern_b,
+        meta.quatern_c,
+        meta.quatern_d,
+        meta.qoffset_x,
+        meta.qoffset_y,
+        meta.qoffset_z,
+        meta.pixdim[0u64],
+        meta.pixdim[1u64],
+        meta.pixdim[2u64],
+        meta.pixdim[3u64],
+    )?
+}
+
+/// Compute the Method 3 (`sform`) 4x4 affine matrix for `meta`.
+@inline(always)
+pub fn NiftiMeta.sform_mat4(meta: NiftiMeta) -> Mat4 {
+    sform_to_mat4(meta.srow_x, meta.srow_y, meta.srow_z)
+}
+
+/// Compute the best available 4x4 affine matrix: prioritizes `sform` (`sform_code != 0`),
+/// then `qform` (`qform_code != 0`), otherwise falls back to `base_affine`.
+pub fn NiftiMeta.best_affine(meta: NiftiMeta) -> Mat4 fails { NiftiError } {
+    if meta.sform_code != 0i32 {
+        return meta.sform_mat4()
+    }
+    if meta.qform_code != 0i32 {
+        return meta.qform_mat4()?
+    }
+    let d1: u64 = meta.dims[0u64]
+    let d2: u64 = if meta.ndim >= 2u8 { meta.dims[1u64] } else { 1u64 }
+    let d3: u64 = if meta.ndim >= 3u8 { meta.dims[2u64] } else { 1u64 }
+    base_affine(d1, d2, d3, meta.pixdim[1u64], meta.pixdim[2u64], meta.pixdim[3u64])
+}
+
+/// Transform voxel coordinates `(i, j, k)` to world coordinates using `best_affine()`.
+pub fn NiftiMeta.voxel_to_world(meta: NiftiMeta, i: f64, j: f64, k: f64) -> Vec3 fails { NiftiError } {
+    let mat: Mat4 = meta.best_affine()?
+    mat.voxel_to_world(i, j, k)
+}
+
+/// Compute Method 2 (`qform`) 4x4 affine matrix directly from a `Nifti1Header`.
+pub fn Nifti1Header.qform_mat4(h: Nifti1Header) -> Mat4 fails { NiftiError } {
+    qform_to_mat4(
+        h.quatern_b.to_f64(),
+        h.quatern_c.to_f64(),
+        h.quatern_d.to_f64(),
+        h.qoffset_x.to_f64(),
+        h.qoffset_y.to_f64(),
+        h.qoffset_z.to_f64(),
+        h.pixdim[0u64].to_f64(),
+        h.pixdim[1u64].to_f64(),
+        h.pixdim[2u64].to_f64(),
+        h.pixdim[3u64].to_f64(),
+    )?
+}
+
+/// Compute Method 3 (`sform`) 4x4 affine matrix directly from a `Nifti1Header`.
+pub fn Nifti1Header.sform_mat4(h: Nifti1Header) -> Mat4 {
+    sform_to_mat4(
+        [h.srow_x[0u64].to_f64(), h.srow_x[1u64].to_f64(), h.srow_x[2u64].to_f64(), h.srow_x[3u64].to_f64()],
+        [h.srow_y[0u64].to_f64(), h.srow_y[1u64].to_f64(), h.srow_y[2u64].to_f64(), h.srow_y[3u64].to_f64()],
+        [h.srow_z[0u64].to_f64(), h.srow_z[1u64].to_f64(), h.srow_z[2u64].to_f64(), h.srow_z[3u64].to_f64()],
+    )
+}
+
+/// Compute best available affine matrix from a `Nifti1Header`.
+pub fn Nifti1Header.best_affine(h: Nifti1Header) -> Mat4 fails { NiftiError } {
+    if h.sform_code != 0i16 {
+        return h.sform_mat4()
+    }
+    if h.qform_code != 0i16 {
+        return h.qform_mat4()?
+    }
+    let d1: u64 = if h.dim[1u64] > 0i16 { h.dim[1u64].to_u64() } else { 1u64 }
+    let d2: u64 = if h.dim[0u64] >= 2i16 && h.dim[2u64] > 0i16 { h.dim[2u64].to_u64() } else { 1u64 }
+    let d3: u64 = if h.dim[0u64] >= 3i16 && h.dim[3u64] > 0i16 { h.dim[3u64].to_u64() } else { 1u64 }
+    base_affine(d1, d2, d3, h.pixdim[1u64].to_f64(), h.pixdim[2u64].to_f64(), h.pixdim[3u64].to_f64())
+}
+
+/// Transform voxel `(i, j, k)` to world coordinates using `Nifti1Header.best_affine()`.
+pub fn Nifti1Header.voxel_to_world(h: Nifti1Header, i: f64, j: f64, k: f64) -> Vec3 fails { NiftiError } {
+    h.best_affine()?.voxel_to_world(i, j, k)
+}
+
+/// Compute Method 2 (`qform`) 4x4 affine matrix directly from a `Nifti2Header`.
+pub fn Nifti2Header.qform_mat4(h: Nifti2Header) -> Mat4 fails { NiftiError } {
+    qform_to_mat4(
+        h.quatern_b,
+        h.quatern_c,
+        h.quatern_d,
+        h.qoffset_x,
+        h.qoffset_y,
+        h.qoffset_z,
+        h.pixdim[0u64],
+        h.pixdim[1u64],
+        h.pixdim[2u64],
+        h.pixdim[3u64],
+    )?
+}
+
+/// Compute Method 3 (`sform`) 4x4 affine matrix directly from a `Nifti2Header`.
+pub fn Nifti2Header.sform_mat4(h: Nifti2Header) -> Mat4 {
+    sform_to_mat4(h.srow_x, h.srow_y, h.srow_z)
+}
+
+/// Compute best available affine matrix from a `Nifti2Header`.
+pub fn Nifti2Header.best_affine(h: Nifti2Header) -> Mat4 fails { NiftiError } {
+    if h.sform_code != 0i32 {
+        return h.sform_mat4()
+    }
+    if h.qform_code != 0i32 {
+        return h.qform_mat4()?
+    }
+    let d1: u64 = if h.dim[1u64] > 0i64 { h.dim[1u64].to_u64() } else { 1u64 }
+    let d2: u64 = if h.dim[0u64] >= 2i64 && h.dim[2u64] > 0i64 { h.dim[2u64].to_u64() } else { 1u64 }
+    let d3: u64 = if h.dim[0u64] >= 3i64 && h.dim[3u64] > 0i64 { h.dim[3u64].to_u64() } else { 1u64 }
+    base_affine(d1, d2, d3, h.pixdim[1u64], h.pixdim[2u64], h.pixdim[3u64])
+}
+
+/// Transform voxel `(i, j, k)` to world coordinates using `Nifti2Header.best_affine()`.
+pub fn Nifti2Header.voxel_to_world(h: Nifti2Header, i: f64, j: f64, k: f64) -> Vec3 fails { NiftiError } {
+    h.best_affine()?.voxel_to_world(i, j, k)
+}

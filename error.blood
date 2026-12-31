@@ -1,0 +1,351 @@
+/// Zero-allocation error taxonomy (`NiftiError`), NIH NIfTI-1 & NIfTI-2 wire
+/// constants, `Endianness`, `NiftiVersion`, `NiftiKind`, `NiftiLimits`
+/// anti-gzip-bomb/DoS guards, checked arithmetic, endian-aware scalar loaders,
+/// and zero-alloc byte-slice helpers shared across `nifti_neuro`.
+namespace nifti_neuro
+
+// ---------------------------------------------------------------------------
+// NIH NIfTI-1 & NIfTI-2 Binary Format Constants
+// ---------------------------------------------------------------------------
+
+/// Fixed byte length of a NIfTI-1 header (`348` bytes).
+pub const NIFTI1_HEADER_LEN: u64 = 348u64
+/// Minimum `vox_offset` for a single-file NIfTI-1 `.nii` (`348` header + `4` extender).
+pub const NIFTI1_MIN_VOX_OFFSET: u64 = 352u64
+/// Fixed byte length of a NIfTI-2 header (`540` bytes).
+pub const NIFTI2_HEADER_LEN: u64 = 540u64
+/// Minimum `vox_offset` for a single-file NIfTI-2 `.nii` (`540` header + `4` extender).
+pub const NIFTI2_MIN_VOX_OFFSET: u64 = 544u64
+/// Fixed byte length of the extension flag frame (`extender[4]`).
+pub const NIFTI_EXTENDER_LEN: u64 = 4u64
+/// Byte length of each TLV extension header (`esize: i32` + `ecode: i32`).
+pub const NIFTI_EXT_HEADER_LEN: u64 = 8u64
+/// Alignment granularity (and minimum `esize`) for TLV extensions per NIfTI spec.
+pub const NIFTI_EXT_ALIGN: u64 = 16u64
+/// Maximum number of spatial/temporal dimensions (`dim[0] <= 7`).
+pub const NIFTI_MAX_DIMS: u64 = 7u64
+
+/// Canonical `sizeof_hdr` value for NIfTI-1 (`348` = `0x0000_015C`).
+pub const NIFTI1_SIZEOF_HDR: i32 = 348i32
+/// Byte-swapped `sizeof_hdr` value for NIfTI-1 (`0x5C01_0000`).
+pub const NIFTI1_SIZEOF_HDR_SWAPPED: u32 = 0x5c01_0000u32
+/// Canonical `sizeof_hdr` value for NIfTI-2 (`540` = `0x0000_021C`).
+pub const NIFTI2_SIZEOF_HDR: i32 = 540i32
+/// Byte-swapped `sizeof_hdr` value for NIfTI-2 (`0x1C02_0000`).
+pub const NIFTI2_SIZEOF_HDR_SWAPPED: u32 = 0x1c02_0000u32
+
+/// Byte offset of `descrip[80]` in NIfTI-1 headers.
+pub const NIFTI1_DESCRIP_OFFSET: u64 = 148u64
+/// Byte offset of `aux_file[24]` in NIfTI-1 headers.
+pub const NIFTI1_AUX_FILE_OFFSET: u64 = 228u64
+/// Byte offset of `intent_name[16]` in NIfTI-1 headers.
+pub const NIFTI1_INTENT_NAME_OFFSET: u64 = 328u64
+/// Byte offset of `descrip[80]` in NIfTI-2 headers.
+pub const NIFTI2_DESCRIP_OFFSET: u64 = 240u64
+/// Byte offset of `aux_file[24]` in NIfTI-2 headers.
+pub const NIFTI2_AUX_FILE_OFFSET: u64 = 320u64
+/// Byte offset of `intent_name[16]` in NIfTI-2 headers.
+pub const NIFTI2_INTENT_NAME_OFFSET: u64 = 508u64
+
+/// Default maximum decompressed `.nii.gz` size (256 MiB).
+pub const DEFAULT_MAX_DECOMPRESSED_BYTES: u64 = 268_435_456u64
+/// Default maximum TLV extensions allowed in a single NIfTI stream.
+pub const DEFAULT_MAX_EXTENSIONS: u32 = 4_096u32
+/// Default maximum logical voxel count allowed per volume (268M voxels).
+pub const DEFAULT_MAX_VOXELS: u64 = 268_435_456u64
+
+// ---------------------------------------------------------------------------
+// Core Descriptors & Resource Limits
+// ---------------------------------------------------------------------------
+
+/// Byte order of a NIfTI-1 or NIfTI-2 stream, auto-detected via `sizeof_hdr`.
+@derive(Copy, Eq, Show)
+pub enum Endianness {
+    /// Little-Endian byte order.
+    Little
+    /// Big-Endian byte order.
+    Big
+}
+
+/// NIfTI specification major version.
+@derive(Copy, Eq, Show)
+pub enum NiftiVersion {
+    /// NIfTI-1 (`348`-byte header, `"n+1\0"` or `"ni1\0"`).
+    Nifti1
+    /// NIfTI-2 (`540`-byte header, `"n+2\0\r\n\x1a\n"` or `"ni2\0\r\n\x1a\n"`).
+    Nifti2
+}
+
+/// Storage layout indicated by the NIfTI magic bytes.
+@derive(Copy, Eq, Show)
+pub enum NiftiKind {
+    /// Combined single-file `.nii` (`"n+1\0"` or `"n+2\0\r\n\x1a\n"`).
+    SingleFile
+    /// Detached two-file `.hdr`/`.img` pair (`"ni1\0"` or `"ni2\0\r\n\x1a\n"`).
+    HeaderPair
+}
+
+/// Security and resource limits for untrusted `.nii` / `.nii.gz` inputs.
+@derive(Copy, Eq, Show)
+pub struct NiftiLimits {
+    pub max_decompressed_bytes: u64 = DEFAULT_MAX_DECOMPRESSED_BYTES,
+    pub max_extensions: u32 = DEFAULT_MAX_EXTENSIONS,
+    pub max_voxels: u64 = DEFAULT_MAX_VOXELS,
+}
+
+/// Conservative default `NiftiLimits`.
+@inline(always)
+pub fn NiftiLimits.default() -> NiftiLimits {
+    NiftiLimits {}
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation Error Taxonomy
+// ---------------------------------------------------------------------------
+
+/// Comprehensive `@derive(Copy, Eq, Show)` error taxonomy for NIfTI-1 & NIfTI-2
+/// header parsing, TLV extensions, affine transforms, volume access, `.nii.gz`
+/// decompression, and canonical writing.
+@derive(Copy, Eq, Show)
+pub enum NiftiError {
+    /// Input buffer ended before the required byte count was available.
+    Truncated { pub needed: u64, pub available: u64 }
+    /// Checked `u64` arithmetic overflowed.
+    IntegerOverflow
+    /// First 4 bytes (`sizeof_hdr`) matched neither NIfTI-1 (`348`) nor NIfTI-2 (`540`) in LE or BE.
+    InvalidHeaderSize { pub raw_le: u32 }
+    /// Magic signature did not match `"n+1\0"`, `"ni1\0"`, `"n+2\0\r\n\x1a\n"`, or `"ni2\0\r\n\x1a\n"`.
+    InvalidMagic
+    /// Requested NIfTI version did not match the buffer's actual header version.
+    VersionMismatch { pub expected: NiftiVersion, pub actual: NiftiVersion }
+    /// Header `dim[0]` was outside `1..=7` or an active dimension `dim[1..=ndim]` was `<= 0`.
+    InvalidDimensions { pub index: u8, pub value: i64 }
+    /// Unknown or unsupported `datatype` code in the header.
+    InvalidDataType { pub code: i16 }
+    /// Header `bitpix` disagreed with the declared `datatype` width.
+    BitpixMismatch { pub datatype: i16, pub expected_bitpix: i16, pub actual_bitpix: i16 }
+    /// `vox_offset` was negative, non-finite, below minimum header+extender size, or past EOF.
+    InvalidVoxOffset { pub offset: i64, pub min_offset: u64 }
+    /// TLV extension had `esize < 16`, `esize % 16 != 0`, or exceeded `vox_offset`.
+    InvalidExtension { pub offset: u64, pub esize: i32 }
+    /// Number of TLV extensions exceeded `NiftiLimits.max_extensions`.
+    ExtensionLimitExceeded { pub max: u32 }
+    /// Total voxel count exceeded `NiftiLimits.max_voxels`.
+    VoxelCountLimitExceeded { pub count: u64, pub max: u64 }
+    /// Attempted to open a detached `.hdr` (`"ni1\0"` / `"ni2\0..."`) without separate `.img` bytes.
+    NoVolumeData
+    /// Voxel payload had fewer bytes than `voxel_count * datatype.byte_size()`.
+    VolumeTruncated { pub needed: u64, pub available: u64 }
+    /// Coordinate rank did not match volume dimensionality.
+    IncorrectDimensionality { pub expected: u8, pub got: u8 }
+    /// Multi-dimensional coordinate was outside `[0, dim[axis])`.
+    OutOfBounds { pub axis: u8, pub coord: u64, pub dim: u64 }
+    /// Linear voxel or slice index was out of range.
+    IndexOutOfBounds { pub index: u64, pub limit: u64 }
+    /// Requested numeric/color/complex operation is not supported for this `NiftiType`.
+    UnsupportedDataType { pub code: i16 }
+    /// Header enum code (`intent_code`, `qform_code`, `sform_code`, `xyzt_units`, `slice_code`) was invalid.
+    InvalidCode { pub code: i32 }
+    /// Invalid `qform` parameters (negative spatial `pixdim[1..4]` or non-unit quaternion `b^2+c^2+d^2 > 1`).
+    InvalidQform { pub reason: u8 }
+    /// Gzip stream decoding failed for a `.nii.gz` input.
+    InvalidGzip
+    /// Decompressed `.nii.gz` payload exceeded `NiftiLimits.max_decompressed_bytes`.
+    DecompressedLimitExceeded { pub max: u64 }
+    /// Caller-provided destination slice was smaller than the volume element count.
+    BufferTooSmall { pub needed: u64, pub provided: u64 }
+    /// Writer received invalid header dimensions, unsupported datatype, or mismatched payload length.
+    InvalidWriterInput
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Checked Arithmetic & Buffer Bounds Helpers
+// ---------------------------------------------------------------------------
+
+/// Checked `a + b`, failing with `NiftiError.IntegerOverflow` on overflow.
+@inline(always)
+pub fn checked_add_u64(a: u64, b: u64) -> u64 fails { NiftiError } {
+    if b > std.u64.MAX - a {
+        fail .IntegerOverflow
+    }
+    a + b
+}
+
+/// Checked `a * b`, failing with `NiftiError.IntegerOverflow` on overflow.
+@inline(always)
+pub fn checked_mul_u64(a: u64, b: u64) -> u64 fails { NiftiError } {
+    if a == 0u64 || b == 0u64 {
+        return 0u64
+    }
+    if a > std.u64.MAX / b {
+        fail .IntegerOverflow
+    }
+    a * b
+}
+
+/// Verify that `needed` bytes exist in `buf` starting at `pos`.
+@inline(always)
+pub fn check_avail(buf: [u8], pos: u64, needed: u64) fails { NiftiError } {
+    if pos > buf.len() || needed > buf.len() - pos {
+        let avail: u64 = if pos >= buf.len() { 0u64 } else { buf.len() - pos }
+        fail .Truncated { needed, available: avail }
+    }
+}
+
+/// Round `n` up to the next multiple of `16` (checked for `u64` overflow).
+@inline(always)
+pub fn align16_u64(n: u64) -> u64 fails { NiftiError } {
+    let rem: u64 = n & 15u64
+    if rem == 0u64 {
+        return n
+    }
+    checked_add_u64(n, 16u64 - rem)?
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Endian-Aware Scalar Loaders & Writers
+// ---------------------------------------------------------------------------
+
+@inline(always)
+pub fn load_i8(buf: [u8], at: u64) -> i8 {
+    buf[at].to_i8()
+}
+
+@inline(always)
+pub fn load_u16(buf: [u8], at: u64, endian: Endianness) -> u16 {
+    match endian {
+        .Little => std.bytes.load_u16_le(buf, at),
+        .Big => std.bytes.load_u16_be(buf, at),
+    }
+}
+
+@inline(always)
+pub fn load_i16(buf: [u8], at: u64, endian: Endianness) -> i16 {
+    load_u16(buf, at, endian).to_i16()
+}
+
+@inline(always)
+pub fn load_u32(buf: [u8], at: u64, endian: Endianness) -> u32 {
+    match endian {
+        .Little => std.bytes.load_u32_le(buf, at),
+        .Big => std.bytes.load_u32_be(buf, at),
+    }
+}
+
+@inline(always)
+pub fn load_i32(buf: [u8], at: u64, endian: Endianness) -> i32 {
+    load_u32(buf, at, endian).to_i32()
+}
+
+@inline(always)
+pub fn load_u64(buf: [u8], at: u64, endian: Endianness) -> u64 {
+    match endian {
+        .Little => std.bytes.load_u64_le(buf, at),
+        .Big => std.bytes.load_u64_be(buf, at),
+    }
+}
+
+@inline(always)
+pub fn load_i64(buf: [u8], at: u64, endian: Endianness) -> i64 {
+    load_u64(buf, at, endian).to_i64()
+}
+
+@inline(always)
+pub fn load_f32(buf: [u8], at: u64, endian: Endianness) -> f32 {
+    std.f32.from_bits(load_u32(buf, at, endian))
+}
+
+@inline(always)
+pub fn load_f64(buf: [u8], at: u64, endian: Endianness) -> f64 {
+    std.f64.from_bits(load_u64(buf, at, endian))
+}
+
+@inline(always)
+pub fn push_u16_endian(mut out: std.bytes.Bytes, v: u16, endian: Endianness) {
+    match endian {
+        .Little => out.push_u16_le(v),
+        .Big => out.push_u16_be(v),
+    }
+}
+
+@inline(always)
+pub fn push_i16_endian(mut out: std.bytes.Bytes, v: i16, endian: Endianness) {
+    push_u16_endian(mut out, v.to_u16(), endian)
+}
+
+@inline(always)
+pub fn push_u32_endian(mut out: std.bytes.Bytes, v: u32, endian: Endianness) {
+    match endian {
+        .Little => out.push_u32_le(v),
+        .Big => out.push_u32_be(v),
+    }
+}
+
+@inline(always)
+pub fn push_i32_endian(mut out: std.bytes.Bytes, v: i32, endian: Endianness) {
+    push_u32_endian(mut out, v.to_u32(), endian)
+}
+
+@inline(always)
+pub fn push_u64_endian(mut out: std.bytes.Bytes, v: u64, endian: Endianness) {
+    match endian {
+        .Little => out.push_u64_le(v),
+        .Big => out.push_u64_be(v),
+    }
+}
+
+@inline(always)
+pub fn push_i64_endian(mut out: std.bytes.Bytes, v: i64, endian: Endianness) {
+    push_u64_endian(mut out, v.to_u64(), endian)
+}
+
+@inline(always)
+pub fn push_f32_endian(mut out: std.bytes.Bytes, v: f32, endian: Endianness) {
+    push_u32_endian(mut out, v.to_bits(), endian)
+}
+
+@inline(always)
+pub fn push_f64_endian(mut out: std.bytes.Bytes, v: f64, endian: Endianness) {
+    push_u64_endian(mut out, v.to_bits(), endian)
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Slice Helpers
+// ---------------------------------------------------------------------------
+
+/// Return the prefix of `buf` up to the first NUL (`0x00`) byte (zero allocations).
+@inline(always)
+pub fn trim_nul_bytes(buf: [u8]) -> [u8] {
+    let i: u64 = 0u64
+    let n: u64 = buf.len()
+    while i < n {
+        if buf[i] == 0u8 {
+            return buf[0u64..i]
+        }
+        i += 1u64
+    }
+    buf
+}
+
+/// Zero-allocation byte-slice equality.
+@inline(always)
+pub fn slice_eq(a: [u8], b: [u8]) -> bool {
+    let n: u64 = a.len()
+    if n != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Check whether a byte slice starts with the RFC 1952 GZIP magic (`0x1F, 0x8B`).
+@inline(always)
+pub fn is_gzip(buf: [u8]) -> bool {
+    buf.len() >= 2u64 && buf[0u64] == 0x1fu8 && buf[1u64] == 0x8bu8
+}

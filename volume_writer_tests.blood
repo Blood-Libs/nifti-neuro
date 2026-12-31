@@ -1,0 +1,726 @@
+/// Volume access, all 16 `NiftiType` datatypes (scalar, RGB/RGBA, Complex64/128,
+/// Float128/Complex256), `scl_slope`/`scl_inter` scaling (including `scl_slope == 0`),
+/// Fortran 3D/4D indexing & zero-copy axial/timepoint slices, `.hdr`+`.img` pairs,
+/// `.nii.gz` round-trip & anti-gzip-bomb guards, canonical NIfTI-1 & NIfTI-2
+/// writers, and `VolumeStats` tests.
+namespace nifti_neuro
+
+priv fn make_hdr1(dims: [i16; 8], endian: Endianness) -> Nifti1Header {
+    let h: Nifti1Header = Nifti1Header.default()
+    h.dim = dims
+    h.endianness = endian
+    h
+}
+
+priv fn make_hdr2(dims: [i64; 8], endian: Endianness) -> Nifti2Header {
+    let h: Nifti2Header = Nifti2Header.default()
+    h.dim = dims
+    h.endianness = endian
+    h
+}
+
+// ---------------------------------------------------------------------------
+// 1. All 10 Scalar Datatypes Round-Trip in Both LE and BE (NIfTI-1)
+// ---------------------------------------------------------------------------
+
+test "nifti1_all_scalar_datatypes_le_and_be" {
+    let dims: [i16; 8] = [1i16, 4i16, 1i16, 1i16, 1i16, 1i16, 1i16, 1i16]
+    let endians: [Endianness; 2] = [.Little, .Big]
+    let ei: u64 = 0u64
+    while ei < 2u64 {
+        let e: Endianness = endians[ei]
+
+        // Uint8
+        let wu8: Nifti1Writer = Nifti1Writer.new(make_hdr1(dims, e))
+        let bu8: Vec<u8> = wu8.write_u8([0u8, 7u8, 128u8, 255u8])?
+        let vu8: NiftiView = NiftiView.open_auto(bu8.view_of())?
+        assert vu8.datatype() == .Uint8 && vu8.endianness() == e
+        assert vu8.get_f64_at(0u64)? == 0.0f64 && vu8.get_f64_at(3u64)? == 255.0f64
+
+        // Int8
+        let wi8: Nifti1Writer = Nifti1Writer.new(make_hdr1(dims, e))
+        let bi8: Vec<u8> = wi8.write_i8([-128i8, -1i8, 0i8, 127i8])?
+        let vi8: NiftiView = NiftiView.open_auto(bi8.view_of())?
+        assert vi8.datatype() == .Int8
+        assert vi8.get_f64_at(0u64)? == -128.0f64 && vi8.get_f64_at(3u64)? == 127.0f64
+
+        // Uint16
+        let wu16: Nifti1Writer = Nifti1Writer.new(make_hdr1(dims, e))
+        let bu16: Vec<u8> = wu16.write_u16([0u16, 1024u16, 40000u16, 65535u16])?
+        let vu16: NiftiView = NiftiView.open_auto(bu16.view_of())?
+        assert vu16.datatype() == .Uint16
+        assert vu16.get_f64_at(2u64)? == 40000.0f64 && vu16.get_f64_at(3u64)? == 65535.0f64
+
+        // Int16
+        let wi16: Nifti1Writer = Nifti1Writer.new(make_hdr1(dims, e))
+        let bi16: Vec<u8> = wi16.write_i16([-32768i16, -256i16, 512i16, 32767i16])?
+        let vi16: NiftiView = NiftiView.open_auto(bi16.view_of())?
+        assert vi16.datatype() == .Int16
+        assert vi16.get_raw_i16_at(0u64)? == -32768i16
+        assert vi16.get_i16_at(3u64)? == 32767i16
+
+        // Uint32
+        let wu32: Nifti1Writer = Nifti1Writer.new(make_hdr1(dims, e))
+        let bu32: Vec<u8> = wu32.write_u32([0u32, 100_000u32, 3_000_000_000u32, 4_294_967_295u32])?
+        let vu32: NiftiView = NiftiView.open_auto(bu32.view_of())?
+        assert vu32.datatype() == .Uint32
+        assert vu32.get_f64_at(2u64)? == 3_000_000_000.0f64
+
+        // Int32
+        let wi32: Nifti1Writer = Nifti1Writer.new(make_hdr1(dims, e))
+        let bi32: Vec<u8> = wi32.write_i32([-1_000_000i32, -1i32, 42i32, 1_000_000i32])?
+        let vi32: NiftiView = NiftiView.open_auto(bi32.view_of())?
+        assert vi32.datatype() == .Int32
+        assert vi32.get_f64_at(0u64)? == -1_000_000.0f64 && vi32.get_f64_at(3u64)? == 1_000_000.0f64
+
+        // Uint64
+        let wu64: Nifti1Writer = Nifti1Writer.new(make_hdr1(dims, e))
+        let bu64: Vec<u8> = wu64.write_u64([0u64, 1u64, 1_000_000_000_000u64, 9_007_199_254_740_992u64])?
+        let vu64: NiftiView = NiftiView.open_auto(bu64.view_of())?
+        assert vu64.datatype() == .Uint64
+        assert vu64.get_f64_at(2u64)? == 1_000_000_000_000.0f64
+
+        // Int64
+        let wi64: Nifti1Writer = Nifti1Writer.new(make_hdr1(dims, e))
+        let bi64: Vec<u8> = wi64.write_i64([-5_000_000_000i64, -1i64, 0i64, 5_000_000_000i64])?
+        let vi64: NiftiView = NiftiView.open_auto(bi64.view_of())?
+        assert vi64.datatype() == .Int64
+        assert vi64.get_f64_at(0u64)? == -5_000_000_000.0f64 && vi64.get_f64_at(3u64)? == 5_000_000_000.0f64
+
+        // Float32
+        let wf32: Nifti1Writer = Nifti1Writer.new(make_hdr1(dims, e))
+        let bf32: Vec<u8> = wf32.write_f32([-12.5f32, 0.0f32, 3.25f32, 1024.75f32])?
+        let vf32: NiftiView = NiftiView.open_auto(bf32.view_of())?
+        assert vf32.datatype() == .Float32
+        assert vf32.get_f32_at(0u64)? == -12.5f32 && vf32.get_f32_at(3u64)? == 1024.75f32
+
+        // Float64
+        let wf64: Nifti1Writer = Nifti1Writer.new(make_hdr1(dims, e))
+        let bf64: Vec<u8> = wf64.write_f64([-1.0e12f64, -0.125f64, 0.0f64, 1.0e12f64])?
+        let vf64: NiftiView = NiftiView.open_auto(bf64.view_of())?
+        assert vf64.datatype() == .Float64
+        assert vf64.get_f64_at(1u64)? == -0.125f64 && vf64.get_f64_at(3u64)? == 1.0e12f64
+
+        ei += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Multi-Channel RGB24, RGBA32, Complex64, Complex128, Float128, Complex256
+// ---------------------------------------------------------------------------
+
+test "nifti1_rgb24_rgba32_unscaled_and_complex64_complex128_scaled" {
+    let dims: [i16; 8] = [1i16, 2i16, 1i16, 1i16, 1i16, 1i16, 1i16, 1i16]
+
+    // RGB24 must NEVER be rescaled even when scl_slope != 0
+    let h_rgb: Nifti1Header = make_hdr1(dims, .Little)
+    h_rgb.scl_slope = 2.0f32
+    h_rgb.scl_inter = 100.0f32
+    let w_rgb: Nifti1Writer = Nifti1Writer.new(h_rgb)
+    let b_rgb: Vec<u8> = w_rgb.write_rgb24([
+        Rgb24 { r: 10u8, g: 20u8, b: 30u8 },
+        Rgb24 { r: 255u8, g: 128u8, b: 0u8 },
+    ])?
+    let v_rgb: NiftiView = NiftiView.open_nifti1(b_rgb.view_of())?
+    assert v_rgb.datatype() == .Rgb24
+    assert v_rgb.get_rgb24_at(0u64)? == Rgb24 { r: 10u8, g: 20u8, b: 30u8 }
+    assert v_rgb.get_rgb24_at(1u64)? == Rgb24 { r: 255u8, g: 128u8, b: 0u8 }
+    let r_rgb_scalar: Result<f64, NiftiError> = try { v_rgb.get_f64_at(0u64)? }
+    assert r_rgb_scalar.is_err()
+
+    // RGBA32 unscaled
+    let w_rgba: Nifti1Writer = Nifti1Writer.new(h_rgb)
+    let b_rgba: Vec<u8> = w_rgba.write_rgba32([
+        Rgba32 { r: 1u8, g: 2u8, b: 3u8, a: 255u8 },
+        Rgba32 { r: 40u8, g: 50u8, b: 60u8, a: 128u8 },
+    ])?
+    let v_rgba: NiftiView = NiftiView.open_nifti1(b_rgba.view_of())?
+    assert v_rgba.get_rgba32_at(0u64)? == Rgba32 { r: 1u8, g: 2u8, b: 3u8, a: 255u8 }
+    assert v_rgba.get_rgba32_at(1u64)? == Rgba32 { r: 40u8, g: 50u8, b: 60u8, a: 128u8 }
+
+    // Complex64 BE: both real & imaginary parts scaled by scl_slope/scl_inter per NIfTI spec
+    let h_c64: Nifti1Header = make_hdr1(dims, .Big)
+    h_c64.scl_slope = 0.5f32
+    h_c64.scl_inter = 10.0f32
+    let w_c64: Nifti1Writer = Nifti1Writer.new(h_c64)
+    let b_c64: Vec<u8> = w_c64.write_complex64([
+        Complex64 { re: 4.0f32, im: -6.0f32 },
+        Complex64 { re: 20.0f32, im: 0.0f32 },
+    ])?
+    let v_c64: NiftiView = NiftiView.open_auto(b_c64.view_of())?
+    assert v_c64.endianness() == .Big
+    let c0: Complex64 = v_c64.get_complex64_at(0u64)?
+    assert c0.re == 12.0f32 && c0.im == 7.0f32
+    let c1: Complex64 = v_c64.get_complex64_at(1u64)?
+    assert c1.re == 20.0f32 && c1.im == 10.0f32
+
+    // Complex128 LE with scl_slope == 0 (identity)
+    let h_c128: Nifti1Header = make_hdr1(dims, .Little)
+    h_c128.scl_slope = 0.0f32
+    h_c128.scl_inter = 999.0f32
+    let w_c128: Nifti1Writer = Nifti1Writer.new(h_c128)
+    let b_c128: Vec<u8> = w_c128.write_complex128([
+        Complex128 { re: 1.25f64, im: -2.5f64 },
+        Complex128 { re: 3.75f64, im: 4.125f64 },
+    ])?
+    let v_c128: NiftiView = NiftiView.open_auto(b_c128.view_of())?
+    let z0: Complex128 = v_c128.get_complex128_at(0u64)?
+    assert z0.re == 1.25f64 && z0.im == -2.5f64
+}
+
+test "nifti1_float128_and_complex256_raw_access_and_unsupported_scalar" {
+    let h128: Nifti1Header = Nifti1Header.default()
+    h128.dim = [1i16, 2i16, 1i16, 1i16, 1i16, 1i16, 1i16, 1i16]
+    h128.datatype = 1536i16
+    h128.bitpix = 128i16
+    let w128: Nifti1Writer = Nifti1Writer.new(h128)
+    let raw32: [u8; 32] = [0x42u8; 32]
+    let b128: Vec<u8> = w128.write_raw_volume(raw32)?
+    let v128: NiftiView = NiftiView.open_nifti1(b128.view_of())?
+    assert v128.datatype() == .Float128
+    assert v128.voxel_data().len() == 32u64
+    let r_stat: Result<VolumeStats, NiftiError> = try { v128.compute_stats()? }
+    assert r_stat.is_err()
+
+    let h256: Nifti1Header = Nifti1Header.default()
+    h256.dim = [1i16, 1i16, 1i16, 1i16, 1i16, 1i16, 1i16, 1i16]
+    h256.datatype = 2048i16
+    h256.bitpix = 256i16
+    let w256: Nifti1Writer = Nifti1Writer.new(h256)
+    let b256: Vec<u8> = w256.write_raw_volume(raw32)?
+    let v256: NiftiView = NiftiView.open_nifti1(b256.view_of())?
+    assert v256.datatype() == .Complex256
+    assert v256.voxel_data().len() == 32u64
+}
+
+// ---------------------------------------------------------------------------
+// 3. `scl_slope` / `scl_inter` Scaling & `scl_slope == 0` Identity Rule
+// ---------------------------------------------------------------------------
+
+test "scl_slope_and_scl_inter_active_vs_zero_identity" {
+    let dims: [i16; 8] = [3i16, 2i16, 2i16, 1i16, 1i16, 1i16, 1i16, 1i16]
+
+    // Active slope = 0.5, inter = 16.0
+    let h1: Nifti1Header = make_hdr1(dims, .Little)
+    h1.scl_slope = 0.5f32
+    h1.scl_inter = 16.0f32
+    let w1: Nifti1Writer = Nifti1Writer.new(h1)
+    let b1: Vec<u8> = w1.write_i16([-10i16, 0i16, 20i16, 100i16])?
+    let v1: NiftiView = NiftiView.open_nifti1(b1.view_of())?
+    assert v1.has_scaling()
+    assert v1.get_raw_i16_at(0u64)? == -10i16
+    assert v1.get_f32_at(0u64)? == 11.0f32
+    assert v1.get_f64_at(1u64)? == 16.0f64
+    assert v1.get_i16_at(2u64)? == 26i16
+    assert v1.get_f32_at(3u64)? == 66.0f32
+
+    // scl_slope == 0.0 => identity (scl_inter = 999.0 MUST be ignored per NIfTI spec!)
+    let h0: Nifti1Header = make_hdr1(dims, .Little)
+    h0.scl_slope = 0.0f32
+    h0.scl_inter = 999.0f32
+    let w0: Nifti1Writer = Nifti1Writer.new(h0)
+    let b0: Vec<u8> = w0.write_i16([-10i16, 0i16, 20i16, 100i16])?
+    let v0: NiftiView = NiftiView.open_nifti1(b0.view_of())?
+    assert !v0.has_scaling()
+    assert v0.get_f32_at(0u64)? == -10.0f32
+    assert v0.get_f64_at(1u64)? == 0.0f64
+    assert v0.get_i16_at(2u64)? == 20i16
+    assert v0.get_f32_at(3u64)? == 100.0f32
+}
+
+// ---------------------------------------------------------------------------
+// 4. 3D & 4D Fortran Column-Major Indexing & Zero-Copy Slices
+// ---------------------------------------------------------------------------
+
+test "fortran_3d_4d_indexing_and_zero_copy_axial_timepoint_slices" {
+    // 4D volume: nx=4, ny=3, nz=2, nt=2 => 48 voxels
+    let h: Nifti1Header = make_hdr1([4i16, 4i16, 3i16, 2i16, 2i16, 1i16, 1i16, 1i16], .Little)
+    let vals: Vec<i16> = Vec.with_capacity<i16>(48u64)
+    let t: u64 = 0u64
+    while t < 2u64 {
+        let z: u64 = 0u64
+        while z < 2u64 {
+            let y: u64 = 0u64
+            while y < 3u64 {
+                let x: u64 = 0u64
+                while x < 4u64 {
+                    vals.push((t * 1000u64 + z * 100u64 + y * 10u64 + x).to_i16())
+                    x += 1u64
+                }
+                y += 1u64
+            }
+            z += 1u64
+        }
+        t += 1u64
+    }
+    let w: Nifti1Writer = Nifti1Writer.new(h)
+    let raw: Vec<u8> = w.write_i16(vals.view_of())?
+    let v: NiftiView = NiftiView.open_nifti1(raw.view_of())?
+
+    assert v.voxel_count == 48u64
+    assert v.get_i16_4d(3u64, 2u64, 1u64, 1u64)? == 1123i16
+    assert v.get_f32([2u64, 1u64, 0u64, 1u64])? == 1012.0f32
+    assert v.get_f64([0u64, 2u64, 1u64, 0u64])? == 120.0f64
+
+    // Zero-copy axial slice (z=1, t=1) has nx*ny*2 = 24 bytes starting at voxel (0,0,1,1) = 1100
+    let ax: [u8] = v.axial_slice_bytes(1u64, 1u64)?
+    assert ax.len() == 24u64
+    assert load_i16(ax, 0u64, .Little) == 1100i16
+    assert load_i16(ax, 22u64, .Little) == 1123i16
+
+    // Zero-copy timepoint slice (t=1) has nx*ny*nz*2 = 48 bytes starting at voxel (0,0,0,1) = 1000
+    let tp: [u8] = v.timepoint_bytes(1u64)?
+    assert tp.len() == 48u64
+    assert load_i16(tp, 0u64, .Little) == 1000i16
+    assert load_i16(tp, 46u64, .Little) == 1123i16
+
+    // Out of bounds & dimensionality mismatch rejected
+    let r_oob: Result<f64, NiftiError> = try { v.get_f64_4d(4u64, 0u64, 0u64, 0u64)? }
+    assert r_oob.is_err()
+    let r_rank: Result<f64, NiftiError> = try { v.get_f64_3d(0u64, 0u64, 0u64)? }
+    assert r_rank.is_err()
+    let r_ax_oob: Result<[u8], NiftiError> = try { v.axial_slice_bytes(2u64, 0u64)? }
+    assert r_ax_oob.is_err()
+}
+
+// ---------------------------------------------------------------------------
+// 5. Detached `.hdr` + `.img` Pair Support (`open_pair`, NIfTI-1 & NIfTI-2)
+// ---------------------------------------------------------------------------
+
+test "open_pair_nifti1_and_nifti2_hdr_img_le_and_be" {
+    // NIfTI-1 BE pair ("ni1\0")
+    let h1: Nifti1Header = make_hdr1([3i16, 2i16, 2i16, 2i16, 1i16, 1i16, 1i16, 1i16], .Big)
+    h1.magic = [0x6eu8, 0x69u8, 0x31u8, 0x00u8]
+    h1.vox_offset = 0.0f32
+    h1.datatype = 4i16
+    h1.bitpix = 16i16
+    h1.scl_slope = 2.0f32
+    h1.scl_inter = 1.0f32
+    let hdr_bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(348u64)
+    serialize_nifti1_header(h1, mut hdr_bytes)
+
+    let img_bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+    let k: i16 = 0i16
+    while k < 8i16 {
+        push_i16_endian(mut img_bytes, k, .Big)
+        k += 1i16
+    }
+
+    let v1: NiftiView = NiftiView.open_pair(hdr_bytes.view_of(), img_bytes.view_of())?
+    assert v1.version() == .Nifti1 && v1.endianness() == .Big
+    assert v1.get_f64_3d(1u64, 1u64, 1u64)? == 15.0f64 // raw 7 * 2 + 1
+
+    // NIfTI-2 LE pair ("ni2\0\r\n\x1a\n")
+    let h2: Nifti2Header = make_hdr2([2i64, 2i64, 2i64, 1i64, 1i64, 1i64, 1i64, 1i64], .Little)
+    h2.magic = [0x6eu8, 0x69u8, 0x32u8, 0x00u8, 0x0du8, 0x0au8, 0x1au8, 0x0au8]
+    h2.vox_offset = 0i64
+    h2.datatype = 64i16
+    h2.bitpix = 64i16
+    let hdr2_bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(540u64)
+    serialize_nifti2_header(h2, mut hdr2_bytes)
+    let img2_bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    push_f64_endian(mut img2_bytes, 1.5f64, .Little)
+    push_f64_endian(mut img2_bytes, 2.5f64, .Little)
+    push_f64_endian(mut img2_bytes, 3.5f64, .Little)
+    push_f64_endian(mut img2_bytes, 4.5f64, .Little)
+
+    let v2: NiftiView = NiftiView.open_pair(hdr2_bytes.view_of(), img2_bytes.view_of())?
+    assert v2.version() == .Nifti2 && v2.endianness() == .Little
+    assert v2.get_f64([1u64, 1u64])? == 4.5f64
+}
+
+// ---------------------------------------------------------------------------
+// 6. `.nii.gz` Round-Trip & Anti-Gzip-Bomb Guards (NIfTI-1 & NIfTI-2)
+// ---------------------------------------------------------------------------
+
+test "nii_gz_roundtrip_nifti1_and_nifti2_plus_gzip_limits" {
+    // NIfTI-1 .nii.gz round-trip
+    let h1: Nifti1Header = make_hdr1([3i16, 4i16, 4i16, 2i16, 1i16, 1i16, 1i16, 1i16], .Little)
+    h1.scl_slope = 0.25f32
+    h1.scl_inter = 4.0f32
+    h1.set_descrip(std.bytes.of_str("Compressed MRI Volume").view_of())?
+    let w1: Nifti1Writer = Nifti1Writer.new(h1)
+    w1.set_gzip(true)
+    w1.add_extension(6i32, std.bytes.of_str("gzip-ext").view_of())?
+
+    let vals: Vec<f32> = Vec.with_capacity<f32>(32u64)
+    let i: u64 = 0u64
+    while i < 32u64 {
+        vals.push((i.to_f32()) * 4.0f32)
+        i += 1u64
+    }
+    let gz1: Vec<u8> = w1.write_f32(vals.view_of())?
+    assert is_gzip(gz1.view_of())
+
+    let owned1: OwnedNifti = OwnedNifti.from_bytes(gz1.view_of())?
+    let v1: NiftiView = owned1.view()?
+    assert v1.version() == .Nifti1
+    assert slice_eq(v1.descrip_trimmed(), std.bytes.of_str("Compressed MRI Volume").view_of())
+    assert v1.get_f32_3d(0u64, 0u64, 0u64)? == 4.0f32
+    assert v1.get_f32_3d(3u64, 3u64, 1u64)? == 31.0f32 + 4.0f32
+
+    // Reusable decompress_nii_gz_into buffer
+    let scratch: Vec<u8> = Vec.new<u8>()
+    let n_out: u64 = decompress_nii_gz_into(gz1.view_of(), 65536u64, mut scratch)?
+    assert n_out == owned1.bytes.len()
+
+    // NIfTI-2 .nii.gz round-trip (Big-Endian!)
+    let h2: Nifti2Header = make_hdr2([3i64, 2i64, 2i64, 2i64, 1i64, 1i64, 1i64, 1i64], .Big)
+    let w2: Nifti2Writer = Nifti2Writer.new(h2)
+    w2.set_gzip(true)
+    let gz2: Vec<u8> = w2.write_f64([1.0f64, 2.0f64, 3.0f64, 4.0f64, 5.0f64, 6.0f64, 7.0f64, 8.0f64])?
+    assert is_gzip(gz2.view_of())
+    let owned2: OwnedNifti = OwnedNifti.from_bytes(gz2.view_of())?
+    let v2: NiftiView = owned2.view()?
+    assert v2.version() == .Nifti2 && v2.endianness() == .Big
+    assert v2.get_f64_3d(1u64, 1u64, 1u64)? == 8.0f64
+
+    // Anti-gzip-bomb limit rejection
+    let tight: NiftiLimits = NiftiLimits { max_decompressed_bytes: 128u64 }
+    let r_bomb: Result<OwnedNifti, NiftiError> = try { OwnedNifti.from_bytes_with_limits(gz1.view_of(), tight)? }
+    assert r_bomb.is_err()
+
+    // Corrupt gzip rejected
+    let bad_gz: [u8; 8] = [0x1fu8, 0x8bu8, 0x08u8, 0x00u8, 0xffu8, 0xffu8, 0xffu8, 0xffu8]
+    let r_bad: Result<Vec<u8>, NiftiError> = try { decompress_nii_gz(bad_gz, 4096u64)? }
+    assert r_bad.is_err()
+}
+
+// ---------------------------------------------------------------------------
+// 7. Bit-Exact Round-Trip for `Nifti1Writer` and `Nifti2Writer` (LE & BE)
+// ---------------------------------------------------------------------------
+
+test "nifti1_and_nifti2_writers_bit_exact_roundtrip_le_be" {
+    let endians: [Endianness; 2] = [.Little, .Big]
+    let ei: u64 = 0u64
+    while ei < 2u64 {
+        let e: Endianness = endians[ei]
+
+        // NIfTI-1 write -> parse -> re-write == byte-identical
+        let h1: Nifti1Header = make_hdr1([3i16, 2i16, 3i16, 2i16, 1i16, 1i16, 1i16, 1i16], e)
+        h1.qform_code = 1i16
+        h1.sform_code = 2i16
+        h1.scl_slope = 1.5f32
+        h1.scl_inter = -2.0f32
+        h1.set_descrip(std.bytes.of_str("Roundtrip NIfTI-1").view_of())?
+        let w1: Nifti1Writer = Nifti1Writer.new(h1)
+        w1.add_extension(6i32, std.bytes.of_str("meta-1").view_of())?
+        let bytes1_a: Vec<u8> = w1.write_i32([1i32, -2i32, 3i32, -4i32, 5i32, -6i32, 7i32, -8i32, 9i32, -10i32, 11i32, -12i32])?
+
+        let v1: NiftiView = NiftiView.open_nifti1(bytes1_a.view_of())?
+        let ph1: Nifti1Header = v1.header_nifti1()?
+        let w1b: Nifti1Writer = Nifti1Writer.new(ph1)
+        let eit1: ExtensionIter = v1.extensions()
+        loop {
+            let .Some(ext) = eit1.next()? else { break }
+            w1b.add_extension(ext.ecode, ext.data)?
+        }
+        let bytes1_b: Vec<u8> = w1b.write_raw_volume(v1.voxel_data())?
+        assert slice_eq(bytes1_a.view_of(), bytes1_b.view_of())
+
+        // NIfTI-2 write -> parse -> re-write == byte-identical
+        let h2: Nifti2Header = make_hdr2([3i64, 2i64, 2i64, 2i64, 1i64, 1i64, 1i64, 1i64], e)
+        h2.qform_code = 1i32
+        h2.sform_code = 4i32
+        h2.scl_slope = 0.5f64
+        h2.scl_inter = 10.0f64
+        h2.set_descrip(std.bytes.of_str("Roundtrip NIfTI-2").view_of())?
+        let w2: Nifti2Writer = Nifti2Writer.new(h2)
+        w2.add_extension(32i32, std.bytes.of_str("cifti-header").view_of())?
+        let bytes2_a: Vec<u8> = w2.write_f64([0.0f64, 1.5f64, -2.5f64, 3.0f64, 4.25f64, -5.5f64, 6.75f64, 8.0f64])?
+
+        let v2: NiftiView = NiftiView.open_nifti2(bytes2_a.view_of())?
+        let ph2: Nifti2Header = v2.header_nifti2()?
+        let w2b: Nifti2Writer = Nifti2Writer.new(ph2)
+        let eit2: ExtensionIter = v2.extensions()
+        loop {
+            let .Some(ext) = eit2.next()? else { break }
+            w2b.add_extension(ext.ecode, ext.data)?
+        }
+        let bytes2_b: Vec<u8> = w2b.write_raw_volume(v2.voxel_data())?
+        assert slice_eq(bytes2_a.view_of(), bytes2_b.view_of())
+
+        ei += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8. Batch Decoders, Streaming Iterators, `VolumeStats` & NaN Handling
+// ---------------------------------------------------------------------------
+
+test "volume_stats_batch_decoders_iterators_and_nan_skip" {
+    let h: Nifti1Header = make_hdr1([3i16, 2i16, 2i16, 2i16, 1i16, 1i16, 1i16, 1i16], .Little)
+    h.scl_slope = 2.0f32
+    h.scl_inter = -4.0f32
+    let w: Nifti1Writer = Nifti1Writer.new(h)
+    // Raw: [0, 2, 4, 6, -2, 10, NaN, +Inf]
+    // Scaled finite: [-4, 0, 4, 8, -8, 16] => count=8, finite=6, nonzero=5, min=-8, max=16, sum=16, mean=16/6
+    let nan_f32: f32 = std.f32.from_bits(0x7fc0_0000u32)
+    let inf_f32: f32 = std.f32.from_bits(0x7f80_0000u32)
+    let raw: Vec<u8> = w.write_f32([0.0f32, 2.0f32, 4.0f32, 6.0f32, -2.0f32, 10.0f32, nan_f32, inf_f32])?
+    let v: NiftiView = NiftiView.open_nifti1(raw.view_of())?
+
+    let st: VolumeStats = v.compute_stats()?
+    assert st.count == 8u64
+    assert st.finite_count == 6u64
+    assert st.nonzero_count == 5u64
+    assert st.min == -8.0f64
+    assert st.max == 16.0f64
+    assert st.sum == 16.0f64
+    assert (st.mean - (16.0f64 / 6.0f64)).abs() < 1.0e-12f64
+
+    // decode_f32_into & BufferTooSmall
+    let small: [f32; 4] = [0.0f32; 4]
+    let r_sm: Result<u64, NiftiError> = try { v.decode_f32_into(mut small)? }
+    assert r_sm.is_err()
+
+    let dst32: [f32; 8] = [0.0f32; 8]
+    assert v.decode_f32_into(mut dst32)? == 8u64
+    assert dst32[0u64] == -4.0f32 && dst32[1u64] == 0.0f32 && dst32[5u64] == 16.0f32
+
+    let dst64: [f64; 8] = [0.0f64; 8]
+    assert v.decode_f64_into(mut dst64)? == 8u64
+    assert dst64[4u64] == -8.0f64
+
+    // read_all_f32 / read_all_f64
+    let all32: Vec<f32> = v.read_all_f32()?
+    assert all32.len() == 8u64 && all32[2u64] == 4.0f32
+    let all64: Vec<f64> = v.read_all_f64()?
+    assert all64.len() == 8u64 && all64[3u64] == 8.0f64
+
+    // Streaming iterators
+    let it32: ScaledF32Iter = v.iter_scaled_f32()?
+    let n_it32: u64 = 0u64
+    loop {
+        let .Some(_) = it32.next() else { break }
+        n_it32 += 1u64
+    }
+    assert n_it32 == 8u64
+
+    let it64: ScaledF64Iter = v.iter_scaled_f64()?
+    let n_it64: u64 = 0u64
+    loop {
+        let .Some(_) = it64.next() else { break }
+        n_it64 += 1u64
+    }
+    assert n_it64 == 8u64
+}
+
+test "nifti2_all_scalar_and_multichannel_types_plus_limits" {
+    let dims: [i64; 8] = [1i64, 2i64, 1i64, 1i64, 1i64, 1i64, 1i64, 1i64]
+    let w_u8: Nifti2Writer = Nifti2Writer.new(make_hdr2(dims, .Little))
+    assert NiftiView.open_nifti2(w_u8.write_u8([10u8, 200u8])?.view_of())?.get_f64_at(1u64)? == 200.0f64
+
+    let w_i8: Nifti2Writer = Nifti2Writer.new(make_hdr2(dims, .Little))
+    assert NiftiView.open_nifti2(w_i8.write_i8([-50i8, 50i8])?.view_of())?.get_f64_at(0u64)? == -50.0f64
+
+    let w_u16: Nifti2Writer = Nifti2Writer.new(make_hdr2(dims, .Big))
+    assert NiftiView.open_nifti2(w_u16.write_u16([1000u16, 60000u16])?.view_of())?.get_f64_at(1u64)? == 60000.0f64
+
+    let w_i16: Nifti2Writer = Nifti2Writer.new(make_hdr2(dims, .Big))
+    assert NiftiView.open_nifti2(w_i16.write_i16([-1000i16, 1000i16])?.view_of())?.get_i16_at(0u64)? == -1000i16
+
+    let w_u32: Nifti2Writer = Nifti2Writer.new(make_hdr2(dims, .Big))
+    assert NiftiView.open_nifti2(w_u32.write_u32([7u32, 700_000u32])?.view_of())?.get_f64_at(1u64)? == 700_000.0f64
+
+    let w_i32: Nifti2Writer = Nifti2Writer.new(make_hdr2(dims, .Little))
+    assert NiftiView.open_nifti2(w_i32.write_i32([-700_000i32, 700_000i32])?.view_of())?.get_f64_at(0u64)? == -700_000.0f64
+
+    let w_u64: Nifti2Writer = Nifti2Writer.new(make_hdr2(dims, .Big))
+    assert NiftiView.open_nifti2(w_u64.write_u64([1u64, 999_999_999u64])?.view_of())?.get_f64_at(1u64)? == 999_999_999.0f64
+
+    let w_i64: Nifti2Writer = Nifti2Writer.new(make_hdr2(dims, .Little))
+    assert NiftiView.open_nifti2(w_i64.write_i64([-999_999_999i64, 1i64])?.view_of())?.get_f64_at(0u64)? == -999_999_999.0f64
+
+    let w_f32: Nifti2Writer = Nifti2Writer.new(make_hdr2(dims, .Big))
+    assert NiftiView.open_nifti2(w_f32.write_f32([1.25f32, -2.5f32])?.view_of())?.get_f32_at(1u64)? == -2.5f32
+
+    let w_rgb: Nifti2Writer = Nifti2Writer.new(make_hdr2(dims, .Little))
+    assert NiftiView.open_nifti2(w_rgb.write_rgb24([Rgb24 { r: 9u8, g: 8u8, b: 7u8 }, Rgb24 { r: 1u8, g: 2u8, b: 3u8 }])?.view_of())?.get_rgb24_at(0u64)? == Rgb24 { r: 9u8, g: 8u8, b: 7u8 }
+
+    let w_rgba: Nifti2Writer = Nifti2Writer.new(make_hdr2(dims, .Little))
+    assert NiftiView.open_nifti2(w_rgba.write_rgba32([Rgba32 { r: 9u8, g: 8u8, b: 7u8, a: 6u8 }, Rgba32 { r: 1u8, g: 2u8, b: 3u8, a: 4u8 }])?.view_of())?.get_rgba32_at(1u64)? == Rgba32 { r: 1u8, g: 2u8, b: 3u8, a: 4u8 }
+
+    let w_c64: Nifti2Writer = Nifti2Writer.new(make_hdr2(dims, .Big))
+    assert NiftiView.open_nifti2(w_c64.write_complex64([Complex64 { re: 1.0f32, im: 2.0f32 }, Complex64 { re: 3.0f32, im: 4.0f32 }])?.view_of())?.get_complex64_at(1u64)? == Complex64 { re: 3.0f32, im: 4.0f32 }
+
+    let w_c128: Nifti2Writer = Nifti2Writer.new(make_hdr2(dims, .Little))
+    assert NiftiView.open_nifti2(w_c128.write_complex128([Complex128 { re: 5.0f64, im: 6.0f64 }, Complex128 { re: 7.0f64, im: 8.0f64 }])?.view_of())?.get_complex128_at(0u64)? == Complex128 { re: 5.0f64, im: 6.0f64 }
+
+    // Voxel count limit & writer input validation
+    let raw_ok: Vec<u8> = w_f32.write_f32([1.0f32, 2.0f32])?
+    let lim_vox: NiftiLimits = NiftiLimits { max_voxels: 1u64 }
+    let r_lim: Result<NiftiView, NiftiError> = try { NiftiView.open_nifti2_with_limits(raw_ok.view_of(), lim_vox)? }
+    assert r_lim.is_err()
+
+    let r_bad_len: Result<Vec<u8>, NiftiError> = try { w_f32.write_f32([1.0f32, 2.0f32, 3.0f32])? }
+    assert r_bad_len.is_err()
+
+    let h_long: Nifti1Header = Nifti1Header.default()
+    let r_desc: Result<(), NiftiError> = try { h_long.set_descrip([0x41u8; 81])? }
+    assert r_desc.is_err()
+}
+
+test "volume_5d_and_7d_fortran_indexing_and_coordinate_bounds" {
+    // 5D tensor (e.g. DTI symmetric matrix intent): 2 x 2 x 2 x 1 x 3 = 24 voxels
+    let h5: Nifti1Header = make_hdr1([5i16, 2i16, 2i16, 2i16, 1i16, 3i16, 1i16, 1i16], .Little)
+    let vals5: Vec<f32> = Vec.with_capacity<f32>(24u64)
+    let k: u64 = 0u64
+    while k < 24u64 {
+        vals5.push(k.to_f32())
+        k += 1u64
+    }
+    let w5: Nifti1Writer = Nifti1Writer.new(h5)
+    let raw5: Vec<u8> = w5.write_f32(vals5.view_of())?
+    let v5: NiftiView = NiftiView.open_nifti1(raw5.view_of())?
+    assert v5.ndim() == 5u8
+    assert v5.dim(4u64)? == 3u64
+    // Fortran idx for (1, 1, 1, 0, 2) = 1 + 2*(1 + 2*(1 + 2*(0 + 1*2))) = 23
+    assert v5.linear_index([1u64, 1u64, 1u64, 0u64, 2u64])? == 23u64
+    assert v5.get_f32([1u64, 1u64, 1u64, 0u64, 2u64])? == 23.0f32
+
+    // 7D max-rank volume: 2 x 1 x 2 x 1 x 1 x 2 x 2 = 16 voxels
+    let h7: Nifti2Header = make_hdr2([7i64, 2i64, 1i64, 2i64, 1i64, 1i64, 2i64, 2i64], .Big)
+    let vals7: Vec<i16> = Vec.with_capacity<i16>(16u64)
+    k = 0u64
+    while k < 16u64 {
+        vals7.push((k * 10u64).to_i16())
+        k += 1u64
+    }
+    let w7: Nifti2Writer = Nifti2Writer.new(h7)
+    let raw7: Vec<u8> = w7.write_i16(vals7.view_of())?
+    let v7: NiftiView = NiftiView.open_auto(raw7.view_of())?
+    assert v7.ndim() == 7u8 && v7.voxel_count == 16u64
+    assert v7.get_i16([1u64, 0u64, 1u64, 0u64, 0u64, 1u64, 1u64])? == 150i16
+    let r_bad_axis: Result<u64, NiftiError> = try { v7.dim(7u64)? }
+    assert r_bad_axis.is_err()
+}
+
+test "volume_false_4d_singleton_trailing_dim_upstream_case" {
+    // Mirrors upstream nifti-rs `inmem.rs::test_false_4d`: dim = [4, 5, 5, 5, 1, 1, 1, 1]
+    let h: Nifti1Header = make_hdr1([4i16, 5i16, 5i16, 5i16, 1i16, 1i16, 1i16, 1i16], .Little)
+    let vals: Vec<u8> = Vec.filled<u8>(125u64, 7u8)
+    let w: Nifti1Writer = Nifti1Writer.new(h)
+    let raw: Vec<u8> = w.write_u8(vals.view_of())?
+    let v: NiftiView = NiftiView.open_nifti1(raw.view_of())?
+    assert v.ndim() == 4u8
+    assert v.voxel_count == 125u64
+    assert v.timepoint_bytes(0u64)?.len() == 125u64
+    assert v.get_f32_4d(4u64, 4u64, 4u64, 0u64)? == 7.0f32
+    let r_tp1: Result<[u8], NiftiError> = try { v.timepoint_bytes(1u64)? }
+    assert r_tp1.is_err()
+}
+
+test "scl_slope_nan_and_negative_slope_handling" {
+    let h_nan: Nifti1Header = make_hdr1([1i16, 3i16, 1i16, 1i16, 1i16, 1i16, 1i16, 1i16], .Little)
+    h_nan.scl_slope = std.f32.from_bits(0x7fc0_0000u32) // NaN => treated as no scaling!
+    h_nan.scl_inter = 100.0f32
+    let w_nan: Nifti1Writer = Nifti1Writer.new(h_nan)
+    let b_nan: Vec<u8> = w_nan.write_i16([1i16, 2i16, 3i16])?
+    let v_nan: NiftiView = NiftiView.open_nifti1(b_nan.view_of())?
+    assert !v_nan.has_scaling()
+    assert v_nan.get_f32_at(0u64)? == 1.0f32
+    assert v_nan.get_f64_at(2u64)? == 3.0f64
+
+    // Negative slope reverses ordering of min/max in compute_stats
+    let h_neg: Nifti1Header = make_hdr1([1i16, 3i16, 1i16, 1i16, 1i16, 1i16, 1i16, 1i16], .Little)
+    h_neg.scl_slope = -2.0f32
+    h_neg.scl_inter = 10.0f32
+    let w_neg: Nifti1Writer = Nifti1Writer.new(h_neg)
+    let b_neg: Vec<u8> = w_neg.write_i16([1i16, 5i16, 10i16])?
+    let v_neg: NiftiView = NiftiView.open_nifti1(b_neg.view_of())?
+    let st: VolumeStats = v_neg.compute_stats()?
+    // Scaled: [8.0, 0.0, -10.0]
+    assert st.min == -10.0f64
+    assert st.max == 8.0f64
+    assert st.sum == -2.0f64
+    assert st.nonzero_count == 2u64
+}
+
+test "volume_stats_all_nan_and_inf_returns_zero_finite_count" {
+    let h: Nifti1Header = make_hdr1([1i16, 3i16, 1i16, 1i16, 1i16, 1i16, 1i16, 1i16], .Little)
+    let w: Nifti1Writer = Nifti1Writer.new(h)
+    let nan64: f64 = std.f64.from_bits(0x7ff8_0000_0000_0000u64)
+    let pinf64: f64 = std.f64.from_bits(0x7ff0_0000_0000_0000u64)
+    let ninf64: f64 = std.f64.from_bits(0xfff0_0000_0000_0000u64)
+    let raw: Vec<u8> = w.write_f64([nan64, pinf64, ninf64])?
+    let v: NiftiView = NiftiView.open_nifti1(raw.view_of())?
+    let st: VolumeStats = v.compute_stats()?
+    assert st.count == 3u64
+    assert st.finite_count == 0u64
+    assert st.nonzero_count == 0u64
+    assert st.min == 0.0f64 && st.max == 0.0f64 && st.sum == 0.0f64 && st.mean == 0.0f64
+}
+
+test "nifti2_multiple_extensions_le_and_be_vox_offset_alignment" {
+    let h: Nifti2Header = make_hdr2([3i64, 2i64, 2i64, 1i64, 1i64, 1i64, 1i64, 1i64], .Big)
+    let w: Nifti2Writer = Nifti2Writer.new(h)
+    // 0-byte payload => esize = 16; 9-byte payload => align16(17) = 32; 25-byte payload => align16(33) = 48
+    w.add_extension(2i32, [])?
+    w.add_extension(4i32, std.bytes.of_str("AFNI_XML!").view_of())?
+    w.add_extension(6i32, std.bytes.of_str("0123456789012345678901234").view_of())?
+    let raw: Vec<u8> = w.write_f32([1.0f32, 2.0f32, 3.0f32, 4.0f32])?
+    let v: NiftiView = NiftiView.open_nifti2(raw.view_of())?
+    // vox_offset = 544 + 16 + 32 + 48 = 640
+    assert v.voxel_offset() == 640u64
+    let eit: ExtensionIter = v.extensions()
+    let .Some(e0) = eit.next()? else { assert false; return }
+    assert e0.esize == 16i32 && e0.code_kind() == .Dicom && e0.data.len() == 8u64
+    let .Some(e1) = eit.next()? else { assert false; return }
+    assert e1.esize == 32i32 && e1.code_kind() == .Afni && slice_eq(e1.data_trimmed(), std.bytes.of_str("AFNI_XML!").view_of())
+    let .Some(e2) = eit.next()? else { assert false; return }
+    assert e2.esize == 48i32 && e2.code_kind() == .Comment && slice_eq(e2.data_trimmed(), std.bytes.of_str("0123456789012345678901234").view_of())
+    assert eit.next()?.is_none()
+}
+
+test "nifti1_writer_set_endianness_and_raw_getters_error_paths" {
+    let h: Nifti1Header = make_hdr1([1i16, 2i16, 1i16, 1i16, 1i16, 1i16, 1i16, 1i16], .Little)
+    let w: Nifti1Writer = Nifti1Writer.new(h)
+    w.set_endianness(.Big)
+    let raw: Vec<u8> = w.write_f32([2.5f32, -7.5f32])?
+    let v: NiftiView = NiftiView.open_auto(raw.view_of())?
+    assert v.endianness() == .Big
+    assert v.get_raw_f32_at(0u64)? == 2.5f32
+    assert v.get_raw_f64_at(1u64)? == -7.5f64
+
+    // Type-specific getters reject incompatible datatypes
+    let r_i16: Result<i16, NiftiError> = try { v.get_raw_i16_at(0u64)? }
+    assert r_i16.is_err()
+    let r_rgb: Result<Rgb24, NiftiError> = try { v.get_rgb24_at(0u64)? }
+    assert r_rgb.is_err()
+    let r_rgba: Result<Rgba32, NiftiError> = try { v.get_rgba32_at(0u64)? }
+    assert r_rgba.is_err()
+    let r_c64: Result<Complex64, NiftiError> = try { v.get_complex64_at(0u64)? }
+    assert r_c64.is_err()
+    let r_c128: Result<Complex128, NiftiError> = try { v.get_complex128_at(0u64)? }
+    assert r_c128.is_err()
+    let r_oob: Result<f32, NiftiError> = try { v.get_f32_at(2u64)? }
+    assert r_oob.is_err()
+}
+
+test "open_pair_truncated_img_and_hdr_with_extensions" {
+    let h: Nifti1Header = make_hdr1([2i16, 2i16, 2i16, 1i16, 1i16, 1i16, 1i16, 1i16], .Little)
+    h.magic = [0x6eu8, 0x69u8, 0x31u8, 0x00u8]
+    h.vox_offset = 0.0f32
+    h.datatype = 2i16
+    h.bitpix = 8i16
+    let hdr_out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(384u64)
+    serialize_nifti1_header(h, mut hdr_out)
+    hdr_out.push_bytes([1u8, 0u8, 0u8, 0u8])
+    push_i32_endian(mut hdr_out, 16i32, .Little)
+    push_i32_endian(mut hdr_out, 6i32, .Little)
+    hdr_out.push_bytes([0x68u8, 0x69u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+
+    let ok_img: [u8; 4] = [10u8, 20u8, 30u8, 40u8]
+    let v: NiftiView = NiftiView.open_pair(hdr_out.view_of(), ok_img)?
+    assert v.has_extensions()
+    let eit: ExtensionIter = v.extensions()
+    let .Some(ext) = eit.next()? else { assert false; return }
+    assert slice_eq(ext.data_trimmed(), std.bytes.of_str("hi").view_of())
+    assert v.get_f64([1u64, 1u64])? == 40.0f64
+
+    // Truncated .img rejected
+    let short_img: [u8; 3] = [10u8, 20u8, 30u8]
+    let r_short: Result<NiftiView, NiftiError> = try { NiftiView.open_pair(hdr_out.view_of(), short_img)? }
+    assert r_short.is_err()
+}
