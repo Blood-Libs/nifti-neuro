@@ -1,0 +1,27 @@
+# nifti-neuro (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) zero-dep NIfTI-1 & NIfTI-2 neuroimaging MRI/fMRI volumetric codec: LE/BE headers, .nii.gz, TLV extensions, qform/sform 4x4 affine, zero-alloc stats & writers
+
+- Version: v0.1.0
+- Package name: nifti_neuro
+- Install: `blood pkg add github:Blood-Libs/nifti-neuro@v0.1.0 --name nifti_neuro`
+- License: Apache-2.0
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Wire & Network Protocols
+- Repository: https://github.com/Blood-Libs/nifti-neuro
+- Docs: https://blood-libs.github.io/nifti-neuro/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.056 ms vs Rust 0.184 ms (3.29x Rust/Blood)
+- WASM32: Blood 0.058 ms vs Rust 0.064 ms
+- Native ELF: Blood 151.0 KiB vs Rust 316.4 KiB (-52%)
+- Peak RSS: Blood 1896 KiB vs Rust 2732 KiB (-31%)
+
+## Modules (6 source files, 6404 LOC, 43 pub fn)
+- `affine.blood` (345 LOC, 3 pub fn, 2 pub types)
+- `error.blood` (351 LOC, 24 pub fn, 26 pub types)
+- `header.blood` (1276 LOC, 7 pub fn, 6 pub types)
+- `types.blood` (651 LOC, 3 pub fn, 11 pub types)
+- `volume.blood` (1004 LOC, 4 pub fn, 5 pub types)
+- `writer.blood` (706 LOC, 2 pub fn, 3 pub types)
